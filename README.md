@@ -14,7 +14,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.5.1, early and experimental. It boots, it loads models, it answers
+> **Status:** version 0.6, early and experimental. It boots, it loads models, it answers
 > questions. Occasionally it answers them *correctly*. Rough edges are
 > included free of charge. Issues and pull requests are very welcome;
 > complaints about the jokes will be read aloud to the board, which has
@@ -30,8 +30,9 @@ use is a megabyte the model gets.** It will bring this up at parties.
   like a person instead of like a `curl` command.
 - **A second engine for the one model family that deserves it.**
   [QuarkStar](https://github.com/Ninnix/q36) (`q36-server`) is a small C
-  engine that runs exactly two models, Qwen3.6-35B-A3B and Qwen3.8-27B, and
-  was tuned on this very board. Its author reports around 90 tokens/s
+  engine that runs exactly three models, Qwen3.6-35B-A3B, Qwen3.8-27B and
+  the 50 GB Qwen3.8 Flash Next (streamed from disk), and was tuned on this
+  very board. Its author reports around 90 tokens/s
   generation for the 35B MoE at short context (on a 40 CU board), and it
   brings speculative decoding, SSD streaming for models bigger than memory,
   a disk KV cache for coding agents, and an Anthropic-compatible
@@ -220,6 +221,48 @@ bookshelf. Give it a proper PSU and a fan that means business.
 memory, GPU state, storage link speed and server health on one screen, for when you want to know what it's doing without asking it
 and getting a 400-word answer.
 
+## What's new in 0.6
+
+The "bigger than the board, smaller than your patience" release.
+
+- **QuarkStar learns Qwen3.8 Flash Next.** QuarkStar's new model family
+  (architecture `qwen4exp`) is about 50 GB: 22 GB of transformer weights
+  plus 28.8 GB of n-gram tables, in two parts. On a single BC-250 the only
+  way to run it is SSD streaming, which reads weights and n-gram rows from
+  disk for every token. Moraine now recognises it and sets it up the only
+  way that works: SSD streaming on, speculative decoding, image input,
+  disk KV cache and the expert-cache knobs off (the model has no MTP head
+  and no vision), and a 4096-token context like the project uses. The
+  project measured about **2.4 tokens/s** on one board with a fast NVMe SSD
+  and recommends two boards (distributed inference is not part of Moraine).
+- **Qwen3.6-35B-A3B Q4** (19 GiB) is in the QuarkStar download list too.
+  It doesn't fit in memory, so its profiles switch SSD streaming on by
+  themselves.
+- **Slow drives get honest warnings.** SSD streaming reads small,
+  scattered pieces of the model while it generates, the one thing USB
+  sticks are worst at. The wizard, the web profile editor and both download
+  lists warn before you stream a model from a USB drive. The service also
+  stops applying its 4 MiB "USB stick" readahead to streaming profiles: with
+  every page fault pulling in 4 MiB around it, the disk would read the model
+  many times over. They get 128 KiB instead (`LLAMA_STREAM_READAHEAD_KB`).
+- **The load progress bar stops lying about streaming.** A streaming
+  profile reads only part of the model at start, so instead of a bar stuck
+  at 3 % it shows how much has been read and says the rest comes on
+  demand. The QuarkStar benchmark runs a short test for streaming profiles
+  (256 tokens of context, 16 generated) instead of a 4K-token prefill that
+  Flash Next would chew through one token at a time.
+- **Downloads with known sizes** (the QuarkStar list) tell the downloader
+  the total up front, so the free-space check counts both Flash Next parts
+  instead of guessing from the first one.
+- **Fresh upstream bits.** Kernel `linux-lts` 6.18.63 (40 CU `amdgpu`
+  rebuilt to match), Mesa 26.2.7, llama.cpp b12387, QuarkStar at
+  `0cbb90c` (Flash Next, a faster Qwen3.8-27B Q6_K prefill, distributed
+  Q6_K) and the current Alpine 3.24 packages. llama.cpp dropped
+  `--defrag-thold`, which Moraine never used.
+
+Upgrading from 0.5.x: reflash. Copy `/etc/moraine` off first to keep your
+profiles and Hugging Face token.
+
 ## What's new in 0.5.1
 
 The "which disk am I, again?" release.
@@ -362,10 +405,10 @@ take.
 | Component | Version / source |
 |---|---|
 | Base system | Alpine Linux 3.24 (musl, busybox, OpenRC, dropbear) |
-| Kernel | Alpine `linux-lts` 6.18.62 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
-| GPU driver | Mesa 26.2.6 (mainline), RADV only, built without LLVM |
-| Inference | llama.cpp b12257 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
-| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `c29767c`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B and Qwen3.8-27B |
+| Kernel | Alpine `linux-lts` 6.18.63 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
+| GPU driver | Mesa 26.2.7 (mainline), RADV only, built without LLVM |
+| Inference | llama.cpp b12387 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `0cbb90c`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B and Qwen3.8 Flash Next |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch (commit `34cea69`), fixed at the stock 1500 MHz |
 | Monitoring | [amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top) (from Alpine edge/testing) |
 | Firmware | `linux-firmware-amdgpu`, `linux-firmware-rtl_nic`, and absolutely nothing else |
@@ -449,11 +492,15 @@ bump, like a very specific parrot.
 - **Memory estimates are estimates.** They're usually close. The server log
   has the real numbers and no sense of humour.
 - **QuarkStar is alpha software** and deliberately narrow: it loads the
-  project's release GGUFs of two models, and other quants of the same models
+  project's release GGUFs of three models, and other quants of the same models
   may be turned away at the door. It has no API keys, so anyone on your
   network can use a QuarkStar profile's API. Its compute-buffer estimate in
   Moraine is a rough figure; the "context buffers" line in the log is the
   real one.
+- **SSD streaming wants an SSD.** Qwen3.6 Q4 and Flash Next read the model
+  from disk while generating. From an NVMe drive that is "modest"; from a
+  USB stick it is geological. Keep those models on the fastest disk you
+  have, and keep both Flash Next parts together.
 
 ## Acknowledgements
 
