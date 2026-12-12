@@ -1,0 +1,56 @@
+#!/bin/sh
+# moraine-llama-cancel — stop llama-server right now, even halfway through
+# loading a model, and free its memory.
+#
+#   moraine-llama-cancel [--disable] [--quiet]
+#     --disable  also don't start it at boot any more
+#
+# Why not just "rc-service llama-server stop"? While a model loads, the
+# service is still "starting" (OpenRC refuses to stop it), and llama-server
+# ignores the first SIGTERM until loading finishes. Killing only the server
+# would make supervise-daemon respawn it. So: supervisor first, then the
+# server with SIGKILL (it only reads the model; the kernel frees its GPU
+# memory), then fix up OpenRC's state.
+
+RUN=/run/moraine
+disable= quiet=
+for a; do
+	case $a in
+		--disable) disable=1 ;;
+		--quiet) quiet=1 ;;
+		*) echo "usage: $0 [--disable] [--quiet]" >&2; exit 64 ;;
+	esac
+done
+say() { [ -n "$quiet" ] || echo "$*"; }
+
+mkdir -p "$RUN"
+if [ -n "$disable" ]; then
+	rc-update del llama-server default >/dev/null 2>&1
+	say "llama-server will not start at boot."
+fi
+
+# Progress displays (boot console, moraine-setup) watch for this.
+: > "$RUN/llama-cancelled"
+
+# The supervisor: argv0 ends in supervise-daemon, argv1 is the service name.
+for d in /proc/[0-9]*; do
+	set -- $(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+	case ${1##*/} in supervise-daemon) [ "$2" = llama-server ] && kill -KILL "${d#/proc/}" 2>/dev/null ;; esac
+done
+for p in $(pidof llama-swap llama-server q36-server p36-server 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done
+
+i=0
+while pidof llama-swap llama-server q36-server p36-server >/dev/null 2>&1; do
+	i=$((i + 1))
+	[ $i -gt 20 ] && { echo "moraine-llama-cancel: the LLM server did not exit" >&2; exit 1; }
+	sleep 0.5
+done
+
+# If the start is still in progress, the service's start_post sees the
+# cancel file and marks it stopped itself; otherwise reset the state here.
+case $(rc-service llama-server status 2>&1) in
+	*starting*) ;;
+	*) rc-service llama-server zap >/dev/null 2>&1 ;;
+esac
+
+say "llama-server stopped; model unloaded."

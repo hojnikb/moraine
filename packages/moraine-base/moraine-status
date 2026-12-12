@@ -1,0 +1,101 @@
+#!/bin/sh
+# Quick health view of the Moraine.
+
+mib() { awk -v b="$1" 'BEGIN { printf "%d MiB", b / 1048576 }'; }
+
+dev=
+for d in /sys/class/drm/card*/device; do
+	[ "$(cat "$d/device" 2>/dev/null)" = 0x13fe ] && { dev=$d; break; }
+done
+
+echo "== Memory"
+awk '/^(MemTotal|MemAvailable|Cached):/ { printf "  %-13s %6d MiB\n", $1, $2/1024 }' /proc/meminfo
+if [ -n "$dev" ]; then
+	printf '  %-13s %s / %s\n' "VRAM used:" "$(mib "$(cat $dev/mem_info_vram_used)")" "$(mib "$(cat $dev/mem_info_vram_total)")"
+	printf '  %-13s %s / %s\n' "GTT used:"  "$(mib "$(cat $dev/mem_info_gtt_used)")"  "$(mib "$(cat $dev/mem_info_gtt_total)")"
+fi
+[ -r /sys/module/ttm/parameters/pages_limit ] && \
+	printf '  %-13s %s pages\n' "ttm limit:" "$(cat /sys/module/ttm/parameters/pages_limit)"
+
+echo "== GPU"
+if [ -n "$dev" ]; then
+	printf '  %-13s %s\n' "40CU mode:" "$(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null || echo 'n/a (stock amdgpu loaded!)')"
+	cu=$(dmesg 2>/dev/null | grep -o 'active_cu_number [0-9]*' | tail -1)
+	[ -n "$cu" ] && printf '  %-13s %s\n' "CUs:" "${cu#active_cu_number }"
+	for h in $dev/hwmon/hwmon*; do
+		[ -r "$h/temp1_input" ] && printf '  %-13s %s C\n' "edge temp:" "$(($(cat $h/temp1_input) / 1000))"
+	done
+else
+	echo "  BC-250 GPU (1002:13fe) not found"
+fi
+
+echo "== Storage"
+# Negotiated USB link speed per disk: 480 Mb/s = USB 2.0 (~40 MB/s max in
+# practice), 5000/10000 = USB 3.x. Plus the driver (uas is faster).
+for b in /sys/block/sd* /sys/block/nvme*; do
+	[ -e "$b" ] || continue
+	name=${b##*/}
+	sz=$(awk '{ printf "%.0f GB", $1 * 512 / 1e9 }' "$b/size" 2>/dev/null)
+	dev=$(readlink -f "$b/device")
+	link="" drv="" model=$(cat "$b/device/model" 2>/dev/null | sed 's/ *$//')
+	d=$dev
+	while [ "$d" != / ] && [ -n "$d" ]; do
+		if [ -z "$drv" ] && [ -e "$d/driver" ] && [ -e "$d/bInterfaceClass" ]; then
+			drv=$(basename "$(readlink -f "$d/driver")")
+		fi
+		if [ -r "$d/speed" ] && [ -r "$d/version" ]; then
+			sp=$(cat "$d/speed")
+			case $sp in
+				480) link="USB 2.0 (480 Mb/s)" ;;
+				5000) link="USB 3.0 (5 Gb/s)" ;;
+				10000) link="USB 3.1 (10 Gb/s)" ;;
+				20000) link="USB 3.2 (20 Gb/s)" ;;
+				*) link="USB ($sp Mb/s)" ;;
+			esac
+			break
+		fi
+		d=${d%/*}
+	done
+	case $name in nvme*) link="NVMe" ;; esac
+	printf '  %-8s %-9s %-22s %s %s\n' "$name" "$sz" "${link:-SATA/other}" "${drv:+[$drv]}" "$model"
+done
+echo "  (USB 2.0 caps reads at ~40 MB/s; use a USB 3.0 port and stick for fast model loading)"
+
+echo "== Services"
+for s in cyan-skillfish-governor-smu llama-server; do
+	printf '  %-28s %s\n' "$s" "$(rc-service "$s" status 2>/dev/null | sed 's/.*status: //')"
+done
+if [ -e /etc/runlevels/default/llama-server ]; then
+	echo "  llama-server starts at boot: yes"
+else
+	echo "  llama-server starts at boot: no (enable in moraine-setup)"
+fi
+[ -s /run/moraine/llama-start-error ] && echo "  last start failure: $(cat /run/moraine/llama-start-error)"
+. /etc/conf.d/llama-server 2>/dev/null
+case ${LLAMA_ENGINE:-llama} in
+	q36) eng="QuarkStar (q36-server)" ;;
+	p36) eng="PreonStar (p36-server)" ;;
+	*) eng="llama.cpp (llama-server)" ;;
+esac
+if [ "$LLAMA_MODE" = swap ]; then
+	echo "  mode: swap (llama-swap serves every profile; the request's model picks one)"
+	echo "  preloaded: ${LLAMA_ACTIVE:-none} - $eng"
+	echo "  model: ${LLAMA_MODEL:-none}"
+	if [ -n "$LLAMA_API_KEY" ]; then
+		run=$(wget -q -T 2 -O - --header "Authorization: Bearer $LLAMA_API_KEY" "http://127.0.0.1:${LLAMA_PORT:-8080}/running" 2>/dev/null)
+	else
+		run=$(wget -q -T 2 -O - "http://127.0.0.1:${LLAMA_PORT:-8080}/running" 2>/dev/null)
+	fi
+	run=$(printf %s "$run" | jq -r '[.running[] | "\(.model) (\(.state))"] | join(", ")' 2>/dev/null)
+	echo "  running now: ${run:-none}"
+else
+	echo "  engine: $eng"
+	echo "  model: ${LLAMA_MODEL:-not configured (run moraine-setup)}"
+fi
+port=${LLAMA_PORT:-8080}
+if /usr/libexec/moraine/llm-ready 2; then
+	echo "  API: http://$(hostname):$port/v1  (ready)"
+else
+	echo "  API: port $port not answering (stopped or still loading)"
+fi
+[ -e /etc/init.d/moraine-admin ] && echo "  Admin page: http://$(hostname):$(sed -n 's/^ADMIN_PORT="\{0,1\}\([0-9]*\).*/\1/p' /etc/conf.d/moraine-admin 2>/dev/null || echo 8081)/"

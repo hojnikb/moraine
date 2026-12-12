@@ -1,0 +1,50 @@
+#!/bin/sh
+# moraine-login — console login with opinions. getty runs us as
+#   moraine-login -- USERNAME
+# We check the password ourselves (same sha512 hash as /etc/shadow), insult
+# the typist on failure, and on success hand over to "login -f", which
+# does the normal session setup without asking again.
+#
+# Anything unexpected (no cryptpw, odd hash) falls back to plain /bin/login.
+
+[ "$1" = "--" ] && shift
+user=$1
+INSULTS=/usr/share/moraine/insults.txt
+
+command -v cryptpw >/dev/null || exec /bin/login ${user:+"$user"}
+[ -n "$user" ] || exec /bin/login
+
+insult() {
+	local seed
+	seed=$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' ')
+	awk -v s="${seed:-$$}" 'BEGIN { srand(s) } NF && !/^#/ { n++; l[n] = $0 }
+		END { if (n) print l[int(rand() * n) + 1]; else print "Login incorrect" }' "$INSULTS" 2>/dev/null
+}
+
+hash=$(awk -F: -v u="$user" '$1 == u { print $2; exit }' /etc/shadow 2>/dev/null)
+case $hash in
+	'$6$'*|'$5$'*|'$1$'*) ;;
+	*) exec /bin/login "$user" ;;        # locked / no password / other scheme
+esac
+algo=$(echo "$hash" | cut -d'$' -f2); salt=$(echo "$hash" | cut -d'$' -f3)
+case $algo in 6) m=sha512 ;; 5) m=sha256 ;; 1) m=md5 ;; esac
+
+tries=0
+while [ $tries -lt 3 ]; do
+	printf 'Password: '
+	stty -echo 2>/dev/null
+	IFS= read -r pw
+	stty echo 2>/dev/null
+	echo
+	if [ "$(cryptpw -m "$m" -S "$salt" "$pw" 2>/dev/null)" = "$hash" ]; then
+		pw=
+		exec /bin/login -f "$user"
+	fi
+	pw=
+	tries=$((tries + 1))
+	sleep 2
+	echo
+	echo "  $(insult)"
+	echo
+done
+exit 1

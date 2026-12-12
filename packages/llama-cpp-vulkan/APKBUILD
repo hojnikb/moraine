@@ -1,0 +1,67 @@
+# The OpenRC service lives in bc250-base (so it can change without a
+# rebuild); this package ships only the binaries and the default conf.d.
+#
+# llama.cpp mainline, Vulkan backend only, statically linked into
+# llama-server / llama-bench (no dynamic backend loading, no OpenMP,
+# no BLAS). Tuned for the BC-250's Zen 2 cores.
+_tag=b13190
+
+pkgname=llama-cpp-vulkan
+pkgver=0.0.${_tag#b}
+pkgrel=0
+pkgdesc="llama.cpp server (Vulkan) for the BC-250 inference appliance"
+url="https://github.com/ggml-org/llama.cpp"
+arch="x86_64"
+license="MIT"
+depends="vulkan-loader"
+makedepends="
+	cmake
+	glslang
+	linux-headers
+	openssl-dev
+	python3
+	samurai
+	shaderc
+	spirv-headers
+	vulkan-headers
+	vulkan-loader-dev
+	"
+install="$pkgname.pre-install"
+options="!check"
+source="llama.cpp-$_tag.tar.gz::https://github.com/ggml-org/llama.cpp/archive/refs/tags/$_tag.tar.gz
+	llama-server.confd
+	"
+builddir="$srcdir/llama.cpp-$_tag"
+
+build() {
+	local zen2="-march=znver2 -mtune=znver2"
+	cmake -B build -G Ninja \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr \
+		-DCMAKE_C_FLAGS="${CFLAGS/-Os/-O2} $zen2" \
+		-DCMAKE_CXX_FLAGS="${CXXFLAGS/-Os/-O2} $zen2" \
+		-DBUILD_SHARED_LIBS=OFF \
+		-DGGML_VULKAN=ON \
+		-DGGML_NATIVE=OFF \
+		-DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+		-DGGML_BACKEND_DL=OFF \
+		-DGGML_CPU_ALL_VARIANTS=OFF \
+		-DGGML_OPENMP=OFF \
+		-DGGML_BLAS=OFF \
+		-DLLAMA_BUILD_TESTS=OFF \
+		-DLLAMA_BUILD_EXAMPLES=OFF \
+		-DLLAMA_BUILD_TOOLS=ON \
+		-DLLAMA_BUILD_SERVER=ON \
+		-DGGML_CCACHE=OFF \
+		-DLLAMA_BUILD_NUMBER=${_tag#b} \
+		-DLLAMA_OPENSSL=ON
+	cmake --build build --target llama-server llama-bench
+}
+
+package() {
+	install -Dm755 build/bin/llama-server "$pkgdir"/usr/bin/llama-server
+	install -Dm755 build/bin/llama-bench "$pkgdir"/usr/bin/llama-bench
+	install -Dm644 "$srcdir"/llama-server.confd "$pkgdir"/etc/conf.d/llama-server
+}
+
+sha512sums=""

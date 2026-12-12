@@ -1,0 +1,14 @@
+--- a/src/governor.rs	2026-09-25 14:07:10.011874324 +0000
++++ b/src/governor.rs	2026-09-25 14:07:10.049695553 +0000
+@@ -35,7 +35,10 @@
+     ) -> Result<Self> {
+         let curr_freq = gpu.get_freq()?;
+         let target_freq = *params.allowed_frequency_range.start();
+-        let max_freq = *params.allowed_frequency_range.end();
++        // Start at the configured maximum ([frequency-range] max), not the
++        // hardware maximum; otherwise the cap only applies after the first
++        // thermal-recovery event.
++        let max_freq = *params.initial_frequency_range.end();
+         let requested_range = params.initial_frequency_range.clone();
+         let startup_initial_range = params.initial_frequency_range.clone();
+         let target_cycle_interval = params.adjustment_interval.clone();

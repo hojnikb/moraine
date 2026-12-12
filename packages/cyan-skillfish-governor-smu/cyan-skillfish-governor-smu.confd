@@ -1,0 +1,4 @@
+# Config file passed to the governor.
+GOVERNOR_CONFIG="/etc/cyan-skillfish-governor-smu/config.toml"
+# Extra CLI flags, e.g. "--verbose"
+GOVERNOR_OPTS=""

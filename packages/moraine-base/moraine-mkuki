@@ -1,0 +1,51 @@
+#!/bin/sh
+# Build the Unified Kernel Image (kernel + initramfs + cmdline in one EFI
+# binary) and install it as the ESP's fallback loader, EFI/BOOT/BOOTX64.EFI.
+# No bootloader, nothing extra resident after boot.
+#
+# usage: moraine-mkuki [-o OUTPUT] [KERNEL_RELEASE]
+#   default OUTPUT: /boot/efi/EFI/BOOT/BOOTX64.EFI (ESP is mounted if needed)
+set -eu
+
+FLAVOR=lts
+OUT=
+while getopts o: opt; do
+	case $opt in
+		o) OUT=$OPTARG ;;
+		*) echo "usage: $0 [-o output] [kernel-release]" >&2; exit 1 ;;
+	esac
+done
+shift $((OPTIND - 1))
+
+KREL=${1:-$(cat /usr/share/kernel/$FLAVOR/kernel.release)}
+VMLINUZ=/boot/vmlinuz-$FLAVOR
+INITRD=/boot/initramfs-$FLAVOR
+CMDLINE=/etc/kernel/cmdline
+
+[ -e "$VMLINUZ" ] || { echo "moraine-mkuki: $VMLINUZ missing" >&2; exit 1; }
+[ -s "$CMDLINE" ] || { echo "moraine-mkuki: $CMDLINE missing" >&2; exit 1; }
+
+mounted_here=
+if [ -z "$OUT" ]; then
+	OUT=/boot/efi/EFI/BOOT/BOOTX64.EFI
+	if ! grep -qs ' /boot/efi ' /proc/mounts; then
+		mkdir -p /boot/efi
+		mount /boot/efi
+		mounted_here=1
+	fi
+fi
+cleanup() { [ -n "$mounted_here" ] && umount /boot/efi || :; }
+trap cleanup EXIT
+
+mkinitfs -o "$INITRD" "$KREL"
+
+ucode=
+[ -e /boot/amd-ucode.img ] && ucode=/boot/amd-ucode.img
+
+mkdir -p "$(dirname "$OUT")"
+tmp="$OUT.new"
+# shellcheck disable=SC2086
+efi-mkuki -c "$CMDLINE" -k "$KREL" -o "$tmp" "$VMLINUZ" $ucode "$INITRD"
+mv -f "$tmp" "$OUT"
+sync
+echo "moraine-mkuki: wrote $OUT ($KREL)"

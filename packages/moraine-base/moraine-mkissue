@@ -1,0 +1,41 @@
+#!/bin/sh
+# Write /etc/issue (console login prompt) and /etc/issue.net (SSH banner):
+# system name, hostname, IP address, service URLs and a random quip.
+# Run at boot (moraine-issue) and by udhcpc whenever a lease is (re)bound.
+
+quips=/usr/share/moraine/quips.txt
+name=$( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-Moraine}")
+host=$(hostname)
+ip=$(ip -4 -o addr show scope global 2>/dev/null | awk '{ sub(/\/.*/, "", $4); print $4; exit }')
+aport=$(sed -n 's/^ADMIN_PORT="\{0,1\}\([0-9]*\).*/\1/p' /etc/conf.d/moraine-admin 2>/dev/null)
+lport=$(sed -n 's/^LLAMA_PORT="\{0,1\}\([0-9]*\).*/\1/p' /etc/conf.d/llama-server 2>/dev/null)
+
+# keep the same quip across DHCP renewals during one boot
+if [ -s /run/moraine/quip ]; then
+	quip=$(cat /run/moraine/quip)
+else
+	seed=$(od -An -N4 -tu4 /dev/urandom 2>/dev/null | tr -d ' ')
+	quip=$(awk -v s="${seed:-$$}" 'BEGIN { srand(s) }
+		NF && !/^#/ { n++; l[n] = $0 }
+		END { if (n) print l[int(rand() * n) + 1] }' "$quips" 2>/dev/null)
+	mkdir -p /run/moraine && printf '%s\n' "$quip" > /run/moraine/quip
+fi
+
+addr=${ip:-no network yet}
+{
+	printf '\n%s - LLM inference for the AMD BC-250\n\n' "$name"
+	printf '  Hostname:  %s\n' "$host"
+	printf '  IP:        %s\n' "$addr"
+	if [ -n "$ip" ]; then
+		printf '  API:       http://%s:%s/v1\n' "$ip" "${lport:-8080}"
+		[ -e /etc/init.d/moraine-admin ] && printf '  Admin:     http://%s:%s/\n' "$ip" "${aport:-8081}"
+	fi
+	[ -n "$quip" ] && printf '\n  %s\n' "$quip"
+	printf '\n'
+} | sed 's/\\/\\\\/g' > /etc/issue.new && mv -f /etc/issue.new /etc/issue
+{
+	printf '\n%s (%s, %s)\n' "$name" "$host" "$addr"
+	[ -n "$quip" ] && printf '\n  %s\n' "$quip"
+	printf '\n'
+} > /etc/issue.net.new && mv -f /etc/issue.net.new /etc/issue.net
+exit 0

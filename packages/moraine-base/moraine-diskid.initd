@@ -1,0 +1,156 @@
+#!/sbin/openrc-run
+# Moraine finds its root and boot partitions by filesystem UUID (kernel
+# command line, /etc/fstab). Every image build gets fresh UUIDs, but the
+# SAME image written to two disks (say a USB stick and the NVMe drive)
+# gives both disks the same ones, and then nobody can say which root the
+# initramfs will mount: usually the NVMe one, even when booting from USB.
+#
+# This runs early on every boot. If another disk carries our root or ESP
+# UUID, this disk gets new identifiers (ext4 UUID, ESP volume ID, GPT
+# GUIDs), /etc/fstab and the kernel command line follow, the boot loader
+# (UKI) on this disk's own ESP is rebuilt, and the box reboots once.
+# Afterwards each disk boots its own root, whichever one we were on.
+
+description="Give this Moraine disk its own identity if another disk is a copy"
+
+TRIES=/var/lib/moraine/diskid.tries
+ESPMNT=/run/moraine/diskid-esp
+
+depend() {
+	need dev
+	after hwdrivers mdev modules
+	before fsck root localmount moraine-growroot moraine-espimport
+}
+
+# value of KEY in busybox blkid output for one device
+idval() { blkid "$1" 2>/dev/null | sed -n "s/.* $2=\"\([^\"]*\)\".*/\1/p"; }
+
+# how many OTHER block devices carry UUID $1
+others() {   # uuid own-device
+	blkid 2>/dev/null | grep -F "UUID=\"$1\"" | grep -v "^$2:" | grep -vc '^$'
+}
+
+root_device() {
+	local d
+	d=$(awk '$2 == "/" && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	[ -b "$d" ] && { readlink -f "$d"; return; }
+	# fall back to the kernel command line (root=UUID=...)
+	d=$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)
+	findfs "$d" 2>/dev/null
+}
+
+# ESP = partition 1 of the disk holding $1
+esp_of() {
+	local name disk c
+	name=$(basename "$1")
+	disk=$(basename "$(readlink -f /sys/class/block/"$name"/..)")
+	for c in /sys/class/block/"$disk"/"$disk"*; do
+		[ "$(cat "$c/partition" 2>/dev/null)" = 1 ] && { echo "/dev/${c##*/}"; return; }
+	done
+}
+
+# FAT32 volume ID: 4 bytes, little endian, at 0x43 in the boot sector and
+# in its backup copy (sector 6).
+set_fat_volid() {   # device HEX8
+	local h=$2 b
+	b=$(printf '\\%03o\\%03o\\%03o\\%03o' "0x$(echo "$h" | cut -c7-8)" "0x$(echo "$h" | cut -c5-6)" \
+		"0x$(echo "$h" | cut -c3-4)" "0x$(echo "$h" | cut -c1-2)")
+	# shellcheck disable=SC2059
+	printf "$b" | dd of="$1" bs=1 seek=67 count=4 conv=notrunc 2>/dev/null &&
+	printf "$b" | dd of="$1" bs=1 seek=$((6 * 512 + 67)) count=4 conv=notrunc 2>/dev/null
+}
+
+start() {
+	local root esp disk ruuid euuid n tries nr ne nvid rc
+	root=$(root_device)
+	[ -b "$root" ] || return 0
+	esp=$(esp_of "$root")
+	ruuid=$(idval "$root" UUID)
+	euuid=$(idval "$esp" UUID)
+	[ -n "$ruuid" ] || return 0
+
+	n=$(others "$ruuid" "$root")
+	[ -n "$euuid" ] && n=$((n + $(others "$euuid" "$esp")))
+	if [ "$n" -eq 0 ]; then
+		rm -f "$TRIES"
+		return 0
+	fi
+
+	tries=$(cat "$TRIES" 2>/dev/null); tries=${tries:-0}
+	if [ "$tries" -ge 2 ]; then
+		ewarn "Another disk still has this Moraine disk's identity after $tries attempts."
+		ewarn "Unplug the other Moraine disk, or reflash one of them."
+		return 0
+	fi
+	echo $((tries + 1)) > "$TRIES"
+
+	disk=/dev/$(basename "$(readlink -f /sys/class/block/"$(basename "$root")"/..)")
+	[ -b "$disk" ] || disk=
+	ewarn "Another disk is a copy of this Moraine disk ($disk)."
+	ewarn "Giving $disk its own identity, then rebooting once."
+
+	nr=$(cat /proc/sys/kernel/random/uuid)
+	nvid=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n' | tr a-f A-F)
+	ne="$(echo "$nvid" | cut -c1-4)-$(echo "$nvid" | cut -c5-8)"
+
+	# 1. boot image for the new root UUID, built first (into RAM): if this
+	#    fails nothing has been changed yet
+	cp /etc/kernel/cmdline /run/moraine-cmdline.old 2>/dev/null || { mkdir -p /run/moraine; cp /etc/kernel/cmdline /run/moraine-cmdline.old; }
+	sed -i "s/root=UUID=$ruuid/root=UUID=$nr/; s/root=LABEL=[^ ]*/root=UUID=$nr/" /etc/kernel/cmdline
+	mkdir -p /run/moraine
+	ebegin "Building a boot image for the new identity"
+	/usr/sbin/moraine-mkuki -o /run/moraine/diskid-uki.efi >/dev/null 2>&1
+	if ! eend $?; then
+		cp /run/moraine-cmdline.old /etc/kernel/cmdline
+		ewarn "could not build the boot image; leaving this disk as it is"
+		return 0
+	fi
+
+	# 2. root filesystem UUID (online: the image has metadata_csum_seed)
+	ebegin "New root filesystem UUID"
+	tune2fs -U "$nr" "$root" >/dev/null 2>&1
+	if ! eend $?; then
+		cp /run/moraine-cmdline.old /etc/kernel/cmdline
+		rm -f /run/moraine/diskid-uki.efi
+		return 0
+	fi
+
+	# 3. install the boot image on THIS disk's ESP; undo step 2 if that fails
+	ebegin "Installing the boot image on $esp"
+	mkdir -p "$ESPMNT"
+	grep -qs "^$esp " /proc/mounts && umount "$esp" 2>/dev/null
+	rc=1
+	if mount -t vfat -o rw,umask=0077 "$esp" "$ESPMNT" 2>/dev/null; then
+		cp /run/moraine/diskid-uki.efi "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" &&
+			mv -f "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" "$ESPMNT/EFI/BOOT/BOOTX64.EFI" && rc=0
+		sync
+		umount "$ESPMNT"
+	fi
+	rm -f /run/moraine/diskid-uki.efi
+	if ! eend $rc; then
+		tune2fs -U "$ruuid" "$root" >/dev/null 2>&1
+		cp /run/moraine-cmdline.old /etc/kernel/cmdline
+		ewarn "could not write the boot partition; leaving this disk as it is"
+		return 0
+	fi
+
+	# 4. ESP volume ID (unmounted) and GPT GUIDs, so firmware boot entries
+	#    can tell the disks apart too
+	if [ -n "$euuid" ]; then
+		ebegin "New boot partition ID"
+		set_fat_volid "$esp" "$nvid"
+		eend $? || ne=$euuid
+	fi
+	[ -n "$disk" ] && sfdisk -q --no-reread --no-tell-kernel --disk-id "$disk" "$(cat /proc/sys/kernel/random/uuid)" >/dev/null 2>&1
+	[ -n "$disk" ] && for n in 1 2; do
+		sfdisk -q --no-reread --no-tell-kernel --part-uuid "$disk" "$n" "$(cat /proc/sys/kernel/random/uuid)" >/dev/null 2>&1
+	done
+
+	# 5. fstab follows
+	sed -i -e "s/UUID=$ruuid/UUID=$nr/g" ${euuid:+-e "s/UUID=$euuid/UUID=$ne/g"} /etc/fstab
+
+	einfo "Rebooting so each disk boots its own root..."
+	sync
+	sleep 2
+	reboot -f
+}

@@ -1,0 +1,2 @@
+# busybox syslogd: log to /var/log/messages, rotate at 512 KiB, keep 1.
+SYSLOGD_OPTS="-t -s 512 -b 1"

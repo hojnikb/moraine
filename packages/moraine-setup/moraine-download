@@ -1,0 +1,388 @@
+#!/bin/sh
+# moraine-download [-d DIR] hf  REPO FILE [TOTAL_BYTES]
+# moraine-download [-d DIR] url URL [NAME [TOTAL_BYTES]]
+# moraine-download [-d DIR] hfrepo REPO [NAME [TOTAL_BYTES]]
+# moraine-download prune SRC.gguf POLICY [KEEP_CHARS]
+# moraine-download check-dir DIR     -> resolved directory, or an error
+# moraine-download list-dirs         -> suggested download folders
+#
+# Download a file into /models (or DIR) in the background. GGUF models
+# get all shards of a split model and a validity check. Used by both
+# moraine-setup and the admin page.
+#
+# "hfrepo" fetches a whole Hugging Face repository into the folder NAME
+# (default: the repo's name), for models stored as a directory (PreonStar's
+# BCQ format). The files go to NAME.download/ and the folder is renamed when
+# all are complete.
+#
+# "prune" is not a download but runs the same way (a background job with
+# a state file, cancel and retry): moraine-prune-vocab writes a copy of
+# SRC with a smaller vocabulary next to it, SRC-vocab-POLICY.gguf.
+#
+# Progress for the UIs lives in /run/moraine/dl/<name>.state:
+#   name kind dir repo url total have rate eta status message pid started
+#   updated a1 a2
+# rate is a smoothed byte rate (B/s), eta in seconds (empty = unknown).
+# The file appears under its real name only when complete.
+#
+# Streams straight to disk with busybox wget (~1-2 MB RSS); resumable (-c).
+
+MODELS=/srv/models
+DL=/run/moraine/dl
+TOKEN_FILE=/etc/moraine/hf-token
+INFO=/usr/libexec/moraine/moraine-gguf-info
+
+die() { echo "moraine-download: $*" >&2; exit 64; }
+
+# Where downloads may go: the models drive and real disks. Not /tmp or /run
+# (RAM-backed: a model there would eat the memory it is meant to run in),
+# and not the system directories.
+dest_resolve() {   # dir -> resolved dir on stdout, or error on stderr
+	local d
+	d=$(readlink -f "$1" 2>/dev/null) || { echo "no such folder: $1" >&2; return 1; }
+	[ -d "$d" ] || { echo "not a folder: $1" >&2; return 1; }
+	case $d/ in
+		/srv/*|/media/?*/*|/mnt/?*/*|/root/*|/home/?*/*) ;;
+		*) echo "downloads may only go to /models, /srv, /media, /mnt, /root or /home: $d" >&2; return 1 ;;
+	esac
+	# writable (and not a read-only mount)?
+	if ! ( : > "$d/.moraine-write-test" ) 2>/dev/null; then
+		echo "folder is not writable (read-only drive?): $d" >&2; return 1
+	fi
+	rm -f "$d/.moraine-write-test"
+	echo "$d"
+}
+
+pretty_dir() { case $1 in "$MODELS") echo /models ;; "$MODELS"/*) echo "/models${1#"$MODELS"}" ;; *) echo "$1" ;; esac; }
+
+case $1 in
+check-dir) dest_resolve "$2"; exit ;;
+list-dirs)
+	# /models and its subfolders, writable drives under /media and /mnt, /root
+	{
+		echo "$MODELS"
+		find "$MODELS" -mindepth 1 -maxdepth 2 -type d ! -name '.*' 2>/dev/null | sort
+		awk '$2 ~ "^/(media|mnt)/" && $4 ~ /(^|,)rw(,|$)/ { print $2 }' /proc/mounts | sort -u
+		echo /root
+	} | while read -r d; do dest_resolve "$d" 2>/dev/null; done | awk '!seen[$0]++'
+	exit 0 ;;
+esac
+
+# ------------------------------------------------------------- prune ----
+if [ "$1" = prune ]; then
+	PRUNE=/usr/bin/moraine-prune-vocab
+	src=$2 policy=${3:-english} keepc=$4
+	kind=prune
+	case $policy in english|latin|P1|P1M|P1G|P2) ;; *) die "unknown policy: $policy" ;; esac
+	[ -f "$src" ] || die "no such file: $src"
+	case $src in *.gguf|*.GGUF) ;; *) die "not a GGUF file: $src" ;; esac
+	src=$(readlink -f "$src")
+	DIR=$(dest_resolve "$(dirname "$src")") || exit 64
+	base=$(basename "$src"); base=${base%.*}
+	name="$base-vocab-$policy.gguf"
+	case $name in *[!A-Za-z0-9._+-]*|.*) die "bad file name: $name" ;; esac
+	mkdir -p "$DL"
+	SHOWDIR=$(pretty_dir "$DIR")
+	state="$DL/$name.state" prog="$DL/$name.prune"
+	started=$(date +%s) have=0 rate=0 eta= total=0 status=starting message= tpid=
+	a1=$src a2=$policy
+	setstate() {
+		status=$1; [ $# -gt 1 ] && message=$2
+		{
+			printf 'name=%s\nkind=prune\ndir=%s\nrepo=%s\nurl=%s\ntotal=%s\nhave=%s\n' "$name" "$DIR" "vocabulary: $policy" "$src" "$total" "$have"
+			printf 'rate=%s\neta=%s\nstatus=%s\nmessage=%s\n' "$rate" "$eta" "$status" "$message"
+			printf 'pid=%s\nstarted=%s\nupdated=%s\n' "$$" "$started" "$(date +%s)"
+			printf 'a1=%s\na2=%s\n' "$a1" "$a2"
+		} > "$state.tmp" && mv -f "$state.tmp" "$state"
+	}
+	[ -e "$DIR/$name" ] && { setstate failed "$name already exists in $SHOWDIR"; exit 1; }
+	[ -x "$PRUNE" ] || { setstate failed "moraine-prune-vocab is not installed"; exit 1; }
+	trap 'kill "$tpid" 2>/dev/null; wait "$tpid" 2>/dev/null; setstate cancelled "cancelled"; rm -f "$DIR/$name.part" "$prog" "$prog.tmp" "$DL/$name.out"; exit 1' TERM INT HUP
+	setstate checking "reading the vocabulary"
+	out=$("$PRUNE" --dry-run --policy "$policy" ${keepc:+--keep-chars "$keepc"} "$src" 2>&1) ||
+		{ setstate failed "$(printf %s "$out" | tail -n1 | sed 's/^moraine-prune-vocab: //')"; exit 1; }
+	kv() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | head -n1; }
+	saved=$(kv saved_bytes) kept=$(kv kept) tokens=$(kv tokens)
+	total=$(( $(stat -L -c %s "$src") - ${saved:-0} ))
+	free=$(df -Pk "$DIR" 2>/dev/null | awk 'NR==2 { print $4 }')
+	[ -z "$free" ] || [ $((total / 1024 + 1024)) -lt "$free" ] ||
+		{ setstate failed "not enough space in $SHOWDIR: $((${free:-0} / 1024)) MiB free, $((total / 1048576 + 1024)) MiB needed"; exit 1; }
+	setstate pruning "keeping $kept of $tokens tokens"
+	"$PRUNE" --policy "$policy" ${keepc:+--keep-chars "$keepc"} --progress "$prog" "$src" "$DIR/$name" > "$DL/$name.out" 2>&1 &
+	tpid=$!
+	prev=0 prev_t=$(date +%s)
+	while kill -0 "$tpid" 2>/dev/null; do
+		sleep 1 & wait $!
+		read -r h t < "$prog" 2>/dev/null || continue
+		case $h$t in *[!0-9]*|'') continue ;; esac
+		have=$h; [ "$t" -gt 0 ] && total=$t
+		now=$(date +%s) dt=$((now - prev_t))
+		if [ "$dt" -gt 0 ]; then
+			r=$(( (have - prev) / dt )); [ "$r" -lt 0 ] && r=0
+			if [ "$rate" -eq 0 ]; then rate=$r; else rate=$(( (rate * 7 + r * 3) / 10 )); fi
+			prev=$have prev_t=$now
+		fi
+		eta=; [ "$rate" -gt 0 ] && [ "$total" -gt "$have" ] && eta=$(( (total - have) / rate ))
+		setstate pruning "keeping $kept of $tokens tokens"
+	done
+	if ! wait "$tpid"; then
+		why=$(grep 'moraine-prune-vocab:' "$DL/$name.out" | tail -n1 | sed 's/^moraine-prune-vocab: //')
+		rm -f "$DIR/$name.part" "$prog" "$prog.tmp"
+		setstate failed "${why:-pruning failed}"
+		exit 1
+	fi
+	rm -f "$prog" "$prog.tmp"
+	in_models=; case $DIR/ in "$MODELS"/*) in_models=1 ;; esac
+	[ -n "$in_models" ] && chmod 666 "$DIR/$name"
+	have=$(stat -L -c %s "$DIR/$name"); total=$have eta=0
+	setstate done "saved to $SHOWDIR/$name: $kept of $tokens tokens, $(( (${saved:-0} + 524288) / 1048576 )) MiB smaller, verified"
+	exit 0
+fi
+
+DIR=$MODELS
+if [ "$1" = -d ]; then
+	DIR=$(dest_resolve "$2") || exit 64
+	shift 2
+fi
+kind=$1; shift
+case $kind in
+hf)
+	repo=$1 file=$2 total=${3:-0}
+	a1=$repo a2=$file
+	case $repo in */*) ;; *) die "bad repo" ;; esac
+	case $repo in *[!A-Za-z0-9._/-]*|*..*|/*|*/*/*) die "bad repo" ;; esac
+	case $file in *[!A-Za-z0-9._/-]*|*..*|/*) die "bad file" ;; esac
+	name=${file##*/}
+	sub=${file%"$name"}                       # subfolder in the repo (or empty)
+	base_url="https://huggingface.co/$repo/resolve/main/$sub"
+	query="?download=true"
+	src=$repo ;;
+hfrepo)
+	repo=$1 name=${2:-${1##*/}} total=${3:-0}
+	a1=$repo a2=$name
+	case $repo in */*) ;; *) die "bad repo" ;; esac
+	case $repo in *[!A-Za-z0-9._/-]*|*..*|/*|*/*/*) die "bad repo" ;; esac
+	base_url="https://huggingface.co/$repo/resolve/main/"
+	query="?download=true"
+	src=$repo ;;
+url)
+	url=$1 name=$2 total=${3:-0}   # total: optional, bytes (all parts)
+	case $url in http://?*|https://?*) ;; *) die "only http:// or https:// URLs" ;; esac
+	case $url in *[!-A-Za-z0-9._~:/?#@!\&+,\;=%]*) die "URL contains unsupported characters" ;; esac
+	url=${url%%#*}
+	a2=$name
+	# A Hugging Face page link (blob/main/...) -> the raw file (resolve/main/...)
+	case $url in https://huggingface.co/*/blob/*) url=$(printf %s "$url" | sed 's#/blob/#/resolve/#') ;; esac
+	path=${url%%\?*}
+	query=; [ "$path" != "$url" ] && query="?${url#*\?}"
+	[ -n "$name" ] || name=${path##*/}
+	base_url=${path%/*}/
+	src=${path#*://}; src=${src%%/*}            # host, for the list
+	a1=$url
+	;;
+*) die "usage: moraine-download [-d DIR] hf REPO FILE [TOTAL] | [-d DIR] url URL [NAME] | [-d DIR] hfrepo REPO [NAME] | prune SRC POLICY [KEEP] | check-dir DIR | list-dirs" ;;
+esac
+case $name in ''|*[!A-Za-z0-9._+-]*|.*) die "bad file name: $name" ;; esac
+[ ${#name} -le 200 ] || die "file name too long"
+is_gguf=; case $name in *.gguf|*.GGUF) is_gguf=1 ;; esac
+case $total in ''|*[!0-9]*) total=0 ;; esac
+given_total=$total
+# Only Hugging Face gets the token; never send it to another host.
+use_token=
+case $base_url in https://huggingface.co/*) [ -s "$TOKEN_FILE" ] && use_token=1 ;; esac
+
+mkdir -p "$DL"
+SHOWDIR=$(pretty_dir "$DIR")
+state="$DL/$name.state"
+started=$(date +%s)
+have=0 rate=0 eta= status=starting message=
+
+setstate() {   # status [message]
+	status=$1; [ $# -gt 1 ] && message=$2
+	{
+		printf 'name=%s\nkind=%s\ndir=%s\nrepo=%s\nurl=%s\ntotal=%s\nhave=%s\n' "$name" "$kind" "$DIR" "$src" \
+			"$( [ "$kind" = hfrepo ] && echo "https://huggingface.co/$repo" || echo "$base_url${rname:-$name}")" "$total" "$have"
+		printf 'rate=%s\neta=%s\nstatus=%s\nmessage=%s\n' "$rate" "$eta" "$status" "$message"
+		printf 'pid=%s\nstarted=%s\nupdated=%s\n' "$$" "$started" "$(date +%s)"
+		printf 'a1=%s\na2=%s\n' "$a1" "$a2"      # original arguments, for "retry"
+	} > "$state.tmp" && mv -f "$state.tmp" "$state"
+}
+
+# Shards (GGUF only): NAME-00001-of-000NN.gguf -> download 1..NN
+# rname: the file name on the server; name: the name it gets here.
+# They differ only for a URL download saved under another name.
+rname=$name
+[ "$kind" = url ] && rname=${path##*/}
+parts=$name rparts=$rname
+# Shards (GGUF only): NAME-00001-of-000NN.gguf -> download 1..NN. A split
+# model keeps the server's names (the parts must match each other).
+case $rname in
+*-00001-of-*.gguf|*-00001-of-*.GGUF)
+	if [ -n "$is_gguf" ]; then
+		base=${rname%-00001-of-*}; n=${rname##*-of-}; ext=${n##*.}; n=${n%.*}
+		rparts= i=1
+		ndec=$(echo "$n" | sed 's/^0*//'); : "${ndec:=1}"
+		while [ $i -le "$ndec" ]; do
+			rparts="$rparts $(printf '%s-%05d-of-%s.%s' "$base" "$i" "$n" "$ext")"
+			i=$((i + 1))
+		done
+		parts=$rparts name=$rname
+		state="$DL/$name.state"
+	fi ;;
+esac
+# A whole repository: list its files (Hugging Face API), download them into
+# NAME.download/ and rename that folder when everything is there.
+if [ "$kind" = hfrepo ]; then
+	[ -e "$DIR/$name" ] && { setstate failed "$name already exists in $SHOWDIR"; exit 1; }
+	setstate starting "listing the files"
+	api="https://huggingface.co/api/models/$repo/tree/main"
+	if [ -n "$use_token" ]; then
+		listing=$(wget -q -T 60 -O - --header "Authorization: Bearer $(cat "$TOKEN_FILE")" "$api" 2>/dev/null)
+	else
+		listing=$(wget -q -T 60 -O - "$api" 2>/dev/null)
+	fi
+	files=$(printf %s "$listing" | jq -r '.[] | select(.type == "file") | "\(.path)\t\(.lfs.size // .size)"' 2>/dev/null |
+		grep -v '^\.git' | grep -v '^[^	]*[^A-Za-z0-9._/	-]')
+	[ -n "$files" ] || { setstate failed "could not list the files of $repo"; exit 1; }
+	rparts=$(printf '%s\n' "$files" | cut -f1 | tr '\n' ' ')
+	parts= ; for f in $rparts; do parts="$parts $name.download/$f"; done
+	[ "$given_total" -gt 0 ] || total=$(printf '%s\n' "$files" | awk -F'\t' '{ t += $2 } END { printf "%d", t }')
+	given_total=$total
+	mkdir -p "$DIR/$name.download" || { setstate failed "cannot create $name.download in $SHOWDIR"; exit 1; }
+fi
+nparts=$(echo $parts | wc -w)
+
+[ "$kind" = hfrepo ] || for p in $parts; do
+	[ -e "$DIR/$p" ] && { setstate failed "$p already exists in $SHOWDIR"; exit 1; }
+done
+
+cleanup_parts() { for p in $parts; do rm -f "$DIR/$p.part"; done; }
+trap 'kill "$wpid" 2>/dev/null; setstate cancelled "cancelled"; cleanup_parts; rm -f "$DL/$name.wget" "$hdr"; exit 1' TERM INT HUP
+
+bytes_on_disk() {
+	local b=0 p
+	for p in $parts; do
+		[ -f "$DIR/$p.part" ] && b=$((b + $(stat -c %s "$DIR/$p.part")))
+		[ -f "$DIR/$p" ] && b=$((b + $(stat -c %s "$DIR/$p")))
+	done
+	echo $b
+}
+
+# Size of the running part from wget -S headers (last response wins:
+# redirects print several). Content-Range /TOTAL covers resumed downloads.
+part_size_from_headers() {
+	tr -d '\r' < "$1" | awk '
+		tolower($1) == "content-range:" { n = split($2 " " $3, a, "/"); if (a[n] ~ /^[0-9]+$/) cr = a[n] }
+		tolower($1) == "content-length:" { cl = $2 }
+		tolower($1) ~ /^http\// { cr = ""; cl = "" }
+		END { if (cr != "") print cr; else if (cl != "") print cl + 0 }'
+}
+
+# Fail early when the rest of the download cannot fit on the models drive.
+check_space() {
+	local free need
+	[ "$total" -gt 0 ] || return 0
+	free=$(df -Pk "$DIR" | awk 'NR==2 { print $4 }')
+	need=$(( (total - $(bytes_on_disk)) / 1024 + 1024 ))
+	[ "$need" -lt "${free:-0}" ] && return 0
+	kill "$wpid" 2>/dev/null
+	cleanup_parts
+	setstate failed "not enough space in $SHOWDIR: $((${free:-0} / 1024)) MiB free, $((need / 1024)) MiB needed"
+	rm -f "$DL/$name.wget" "$hdr"
+	exit 1
+}
+
+hdr=$DL/$name.hdr
+wpid=
+check_space
+done_bytes=0          # completed parts
+setstate downloading
+idx=0
+for p in $parts; do
+	idx=$((idx + 1))
+	url="$base_url$(echo $rparts | cut -d' ' -f$idx)$query"
+	mkdir -p "$(dirname "$DIR/$p")"
+	# A finished file of an interrupted repository download is kept.
+	[ -f "$DIR/$p" ] && { done_bytes=$(bytes_on_disk); continue; }
+	if [ -n "$use_token" ]; then
+		wget -q -S -c -T 60 -O "$DIR/$p.part" --header "Authorization: Bearer $(cat "$TOKEN_FILE")" "$url" 2> "$hdr" &
+	else
+		wget -q -S -c -T 60 -O "$DIR/$p.part" "$url" 2> "$hdr" &
+	fi
+	wpid=$!
+	echo "$wpid" > "$DL/$name.wget"
+	known=
+	prev=$(bytes_on_disk) prev_t=$(date +%s)
+	while kill -0 "$wpid" 2>/dev/null; do
+		sleep 2 & wait $!     # interruptible, so cancel acts at once
+		# Total: from the headers when the caller did not know it (URL mode).
+		if [ -z "$known" ]; then
+			ps=$(part_size_from_headers "$hdr")
+			case $ps in ''|*[!0-9]*) ;; *)
+				if [ "$ps" -gt 0 ]; then
+					known=1
+					if [ "$given_total" -eq 0 ]; then
+						# Unknown later shards: assume the same size as this one.
+						left=$(( nparts - $(echo $parts | tr ' ' '\n' | grep -n -x "$p" | cut -d: -f1) ))
+						total=$((done_bytes + ps + left * ps))
+						check_space
+					fi
+				fi ;;
+			esac
+		fi
+		have=$(bytes_on_disk) now=$(date +%s)
+		dt=$((now - prev_t))
+		if [ "$dt" -gt 0 ]; then
+			r=$(( (have - prev) / dt )); [ "$r" -lt 0 ] && r=0
+			# Smoothed rate: 70 % old, 30 % new sample (first sample taken as is).
+			if [ "$rate" -eq 0 ]; then rate=$r; else rate=$(( (rate * 7 + r * 3) / 10 )); fi
+		fi
+		prev=$have prev_t=$now
+		eta=
+		[ "$rate" -gt 0 ] && [ "$total" -gt "$have" ] && eta=$(( (total - have) / rate ))
+		setstate downloading
+	done
+	if ! wait "$wpid"; then
+		why=$(tr -d '\r' < "$hdr" | grep -i 'wget:' | tail -n1 | sed 's/^wget: //')
+		if [ -s "$DIR/$p.part" ]; then
+			setstate failed "download of $p failed: ${why:-network error} (start it again to resume)"
+		else
+			rm -f "$DIR/$p.part"
+			setstate failed "download of $p failed: ${why:-network error}"
+		fi
+		rm -f "$DL/$name.wget" "$hdr"
+		exit 1
+	fi
+	done_bytes=$(bytes_on_disk)
+done
+rm -f "$DL/$name.wget" "$hdr"
+have=$(bytes_on_disk); total=$have; eta=0
+setstate checking "checking the file"
+
+in_models=; case $DIR/ in "$MODELS"/*) in_models=1 ;; esac
+perm=644; [ -n "$in_models" ] && perm=666      # /models is shared by everyone
+for p in $parts; do [ -f "$DIR/$p.part" ] && mv -f "$DIR/$p.part" "$DIR/$p"; chmod "$perm" "$DIR/$p"; done
+if [ "$kind" = hfrepo ]; then
+	if [ ! -f "$DIR/$name.download/bcq.json" ] && [ ! -f "$DIR/$name.download/config.json" ]; then
+		setstate failed "$repo has no bcq.json or config.json; left in $SHOWDIR/$name.download"
+		exit 1
+	fi
+	find "$DIR/$name.download" -type d -exec chmod "$( [ -n "$in_models" ] && echo 777 || echo 755)" {} +
+	mv "$DIR/$name.download" "$DIR/$name" || { setstate failed "could not rename $name.download"; exit 1; }
+	setstate done "saved to $SHOWDIR/$name/"
+	exit 0
+fi
+first=${parts# }; first=${first%% *}
+if [ -n "$is_gguf" ] && ! why=$("$INFO" "$DIR/$first" 2>&1 >/dev/null); then
+	why=$(printf %s "$why" | sed 's/^moraine-gguf-info: //' | head -n1)
+	if [ -n "$in_models" ]; then
+		# In /models it would only clutter the model picker.
+		for p in $parts; do rm -f "$DIR/$p"; done
+		setstate failed "not usable by llama.cpp (${why:-invalid GGUF}); deleted"
+		exit 1
+	fi
+	setstate done "saved to $SHOWDIR/$first (note: llama.cpp cannot load it: ${why:-invalid GGUF})"
+	exit 0
+fi
+setstate done "saved to $SHOWDIR/$first"
+exit 0

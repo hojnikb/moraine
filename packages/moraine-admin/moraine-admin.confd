@@ -1,0 +1,2 @@
+# Port of the Moraine admin web page (login: root + the root password).
+ADMIN_PORT="8081"

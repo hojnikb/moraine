@@ -1,0 +1,11 @@
+#!/bin/sh
+# kernel-hooks: rebuild the UKI when linux-lts (or any module package for it)
+# changes. Args: <flavor> <new-version> [<old-version>]
+flavor=$1 new=$2
+
+[ "$flavor" = lts ] || exit 0
+[ -n "$new" ] || exit 0
+# Image builds generate the UKI explicitly; don't touch a host ESP.
+[ -e /etc/moraine/image-build ] && exit 0
+
+exec /usr/sbin/moraine-mkuki "$new-$flavor"

@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# Moraine admin web page: busybox httpd + shell CGI, basic auth (root).
+
+name="moraine-admin"
+description="Moraine admin web page"
+
+supervisor=supervise-daemon
+command="/usr/sbin/httpd"
+command_args="-f -p ${ADMIN_PORT:-8081} -h /usr/share/moraine/www -c /etc/moraine/httpd.conf"
+respawn_delay=5
+respawn_max=0
+
+depend() {
+	use net
+	after moraine-espimport
+}
+
+start_pre() {
+	# no password file yet: refuse rather than serve without auth
+	if [ ! -s /etc/moraine/httpd.conf ]; then
+		eerror "no /etc/moraine/httpd.conf; set a password with moraine-setup"
+		return 1
+	fi
+	return 0
+}

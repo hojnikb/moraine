@@ -1,0 +1,77 @@
+# Mainline Mesa built as RADV only: no LLVM, no GL/EGL/GBM, no X11/Wayland
+# WSI, no video, no xmlconfig. Alpine's mesa-vulkan-ati links libLLVM,
+# libudev and the X11/xcb/wayland client libs, all of which end up mapped
+# into llama-server; this build maps none of them.
+pkgname=mesa-radv-minimal
+pkgver=26.3.2
+pkgrel=0
+pkgdesc="Mesa RADV Vulkan driver only (headless compute, no LLVM) for BC-250"
+url="https://www.mesa3d.org"
+arch="x86_64"
+license="MIT"
+depends="vulkan-loader"
+makedepends="
+	bison
+	elfutils-dev
+	flex
+	glslang
+	libdrm-dev
+	linux-headers
+	meson
+	py3-mako
+	py3-packaging
+	py3-yaml
+	python3
+	samurai
+	zlib-dev
+	zstd-dev
+	"
+options="!check"
+source="https://archive.mesa3d.org/mesa-$pkgver.tar.xz"
+builddir="$srcdir/mesa-$pkgver"
+
+build() {
+	CFLAGS="${CFLAGS/-Os/-O2} -march=znver2 -mtune=znver2" \
+	CXXFLAGS="${CXXFLAGS/-Os/-O2} -march=znver2 -mtune=znver2" \
+	meson setup build \
+		--prefix=/usr \
+		--buildtype=release \
+		-Db_ndebug=true \
+		-Dplatforms= \
+		-Dgallium-drivers= \
+		-Dvulkan-drivers=amd \
+		-Dllvm=disabled \
+		-Damd-use-llvm=false \
+		-Dopengl=false \
+		-Dgles1=disabled \
+		-Dgles2=disabled \
+		-Degl=disabled \
+		-Dglx=disabled \
+		-Dgbm=disabled \
+		-Dxmlconfig=disabled \
+		-Dexpat=disabled \
+		-Dvideo-codecs= \
+		-Dvulkan-layers= \
+		-Dtools= \
+		-Dlibunwind=disabled \
+		-Dlmsensors=disabled \
+		-Dvalgrind=disabled \
+		-Dbuild-tests=false \
+		-Dzstd=enabled \
+		-Dspirv-tools=disabled \
+		-Ddisplay-info=disabled \
+		-Dteflon=false
+	meson compile -C build
+}
+
+package() {
+	DESTDIR="$pkgdir" meson install -C build --no-rebuild
+	# Keep only the driver and its ICD manifest.
+	find "$pkgdir" -type f \
+		! -name 'libvulkan_radeon.so' ! -name 'radeon_icd.*.json' -delete
+	find "$pkgdir" -depth -type d -empty -delete
+}
+
+sha512sums="
+5310730e3f3e4b8c258667dc0d38cb363da9ba29898ab20f47616e229817ca023ba6b2e660abf4392f72911e3211320d36ead699d09a615b3316060cbfd3b31a  mesa-26.3.2.tar.xz
+"

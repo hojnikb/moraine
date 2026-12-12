@@ -1,0 +1,15 @@
+#!/sbin/openrc-run
+# Login prompt / SSH banner: name, hostname, IP, URLs and a quip.
+# udhcpc refreshes it when the lease arrives or changes (post-bound hook).
+
+description="Write the login prompt (hostname, IP, quip)"
+
+depend() {
+	need localmount
+	after hostname networking
+}
+
+start() {
+	rm -f /run/moraine/quip
+	/usr/libexec/moraine/moraine-mkissue
+}

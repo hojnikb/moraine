@@ -1,0 +1,12 @@
+# /etc/conf.d/moraine-gtt — TTM/GTT sizing, applied before amdgpu loads.
+#
+# The BC-250's 16 GB is shared; whatever the BIOS doesn't carve out as VRAM
+# shows up as system RAM and can be handed to the GPU as GTT. By default the
+# GTT limit is MemTotal minus GTT_RESERVE_MB (kernel + userland + llama-server
+# host-side buffers). Check the result with `moraine-status`.
+
+# MiB of system RAM kept out of the GTT pool.
+GTT_RESERVE_MB="1024"
+
+# Fixed GTT size in MiB; overrides the calculation above when set.
+GTT_MB=""

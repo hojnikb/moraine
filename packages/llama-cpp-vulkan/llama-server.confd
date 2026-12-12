@@ -1,0 +1,31 @@
+# /etc/conf.d/llama-server — sourced by /etc/init.d/llama-server
+# (build.sh regenerates this from config.env)
+
+# Set by bc250-setup. The service is not started until this is set.
+LLAMA_MODEL=""
+LLAMA_HOST="0.0.0.0"
+LLAMA_PORT="8080"
+
+# Empty = let llama.cpp's --fit pick the largest context that fits.
+LLAMA_CTX="16384"
+
+# Memory notes:
+#  -lm dio         load weights with O_DIRECT: no page-cache copy of the GGUF
+#                  alongside the GPU copy while loading (fallback: -lm none)
+#  --cache-ram 0   disable the host-RAM prompt cache (default 8 GiB!), which on
+#                  UMA comes straight out of the GTT budget
+#  -np 1           one slot; every extra slot multiplies KV cache
+#  -ctk/-ctv q8_0  half-size KV cache (needs flash attention)
+LLAMA_ARGS="-ngl 999 -fa on -np 1 -lm dio --cache-ram 0 -ctk q8_0 -ctv q8_0 --jinja --no-webui"
+
+# Optional: require "Authorization: Bearer <key>". Passed via environment,
+# not argv, so it doesn't show up in ps.
+LLAMA_API_KEY=""
+
+# Show a model-loading progress bar when the service starts (boot console
+# or the terminal running rc-service). Boot continues after the timeout.
+LLAMA_BOOT_PROGRESS="yes"
+LLAMA_LOAD_TIMEOUT="900"
+
+# Rotate the log at service start once it exceeds this many KiB.
+LLAMA_LOG_MAX_KB="10240"

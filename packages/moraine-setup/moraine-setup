@@ -1,0 +1,3155 @@
+#!/bin/sh
+# moraine-setup — menu-driven configuration for the Moraine.
+#
+#   * 40 CU unlock on/off, per-WGP masking for boards with bad WGPs
+#   * GPU governor clock/voltage points, clock range, thermal limits
+#   * llama-server wizard: model picker, context, KV cache, memory budget
+#   * GTT pool size
+#
+# Everything is written to the normal config files, so it persists and is
+# applied at boot. Run as root.
+
+VERSION=1.1
+BT="Moraine Setup"
+
+CU_CONF=/etc/modprobe.d/bc250-40cu.conf
+MASK_CONF=/etc/modprobe.d/bc250-disable-cu.conf
+GOV_CONF=/etc/cyan-skillfish-governor-smu/config.toml
+GOV_SVC=cyan-skillfish-governor-smu
+GTT_CONF=/etc/conf.d/moraine-gtt
+LLAMA_CONF=/etc/conf.d/llama-server
+STATE=/etc/moraine/llama-setup.state
+MODEL_DIR=/srv/models
+GGUF_INFO=/usr/libexec/moraine/moraine-gguf-info
+
+NEED_REBOOT=
+RESTART_GOV=
+RESTART_LLAMA=
+
+TMP=$(mktemp -d /tmp/moraine-setup.XXXXXX) || exit 1
+trap 'rm -rf "$TMP"; clear' EXIT
+trap 'exit 130' INT TERM
+
+
+# ---------------------------------------------------------------- helpers --
+
+d() { dialog --stdout --backtitle "$BT" "$@"; }
+msg() { d --title "${2:-Info}" --msgbox "$1" 0 0; }
+yesno() { d --title "${2:-Confirm}" --yesno "$1" 0 0; }
+backup() { [ -f "$1" ] && cp -p "$1" "$1.bak"; }
+
+is_uint() { case $1 in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+# Human-readable MiB → "1.5 GiB" / "512 MiB"
+hmib() { awk -v m="$1" 'BEGIN { if (m >= 1024) printf "%.1f GiB", m/1024; else printf "%d MiB", m }'; }
+
+gpu_dev() {
+	local d
+	for d in /sys/class/drm/card*/device; do
+		[ "$(cat "$d/device" 2>/dev/null)" = 0x13fe ] && { echo "$d"; return 0; }
+	done
+	return 1
+}
+
+# GPU-usable memory in MiB (VRAM carve-out + GTT pool)
+gpu_budget_mib() {
+	local dev v=0 g=0
+	dev=$(gpu_dev) || { echo 0; return; }
+	v=$(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0)
+	g=$(cat "$dev/mem_info_gtt_total" 2>/dev/null || echo 0)
+	echo $(( (v + g) / 1048576 ))
+}
+
+# Read VAR="value" from a shell-style config file without sourcing it.
+conf_get() {
+	[ -f "$1" ] || return 0
+	sed -n "s/^$2=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$1" | tail -n1
+}
+
+# ============================================================ 40 CU mode ==
+
+cu_mode_current() {
+	local m
+	m=$(sed -n 's/^options amdgpu .*bc250_cc_write_mode=\([0-9]*\).*/\1/p' "$CU_CONF" 2>/dev/null | tail -n1)
+	echo "${m:-0}"
+}
+
+mask_current() {
+	sed -n 's/^options amdgpu .*disable_cu=\([0-9.,]*\).*/\1/p' "$MASK_CONF" 2>/dev/null | tail -n1
+}
+
+# Factory harvest per shader array, decoded from the unlock patch's boot log:
+#   bc250-40cu-enable: mode=3 se=0 sh=0 CC=0xfff80000->... SPI=...
+factory_map() {
+	dmesg 2>/dev/null | sed -n 's/.*bc250-40cu[^:]*: mode=[0-9]* se=\([0-9]\) sh=\([0-9]\) CC=\(0x[0-9a-f]*\)->.*/\1 \2 \3/p' |
+	sort -u | while read -r se sh cc; do
+		inactive=$(( (cc >> 16) & 0x1f ))
+		line="SE$se SH$sh: "
+		w=0
+		while [ $w -lt 5 ]; do
+			if [ $(( (inactive >> w) & 1 )) = 1 ]; then line="$line[$w:off] "; else line="$line[$w:on] "; fi
+			w=$((w + 1))
+		done
+		echo "$line"
+	done
+}
+
+cu_menu() {
+	local mode mask cus fmap choice
+	while :; do
+		mode=$(cu_mode_current)
+		mask=$(mask_current)
+		cus=$(dmesg 2>/dev/null | grep -o 'active_cu_number [0-9]*' | tail -n1 | awk '{print $2}')
+		fmap=$(factory_map)
+		choice=$(d --title "GPU compute units" --cancel-label "Back" --menu \
+"Configured mode: $( [ "$mode" = 3 ] && echo '40 CU (unlocked)' || echo 'stock 24 CU' )
+Masked WGPs:     ${mask:-none}
+Running now:     ${cus:-?} CUs (loaded amdgpu mode: $(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null || echo n/a))
+${fmap:+
+Factory layout (from this boot's unlock log):
+$fmap
+}
+Changes take effect after a reboot." 0 0 0 \
+			unlock  "Enable 40 CU mode (all 5 WGPs per shader array)" \
+			stock   "Disable - stock 24 CU" \
+			mask    "Advanced: choose WGPs to disable" \
+			clear   "Advanced: clear all WGP masks") || return 0
+
+		case $choice in
+		unlock) set_cu_mode 3 ;;
+		stock)  set_cu_mode 0 ;;
+		mask)   wgp_mask_menu ;;
+		clear)
+			if [ -n "$(mask_current)" ]; then
+				rm -f "$MASK_CONF"; NEED_REBOOT=1
+				msg "All WGP masks removed (after reboot)."
+			fi ;;
+		esac
+	done
+}
+
+set_cu_mode() {
+	[ "$(cu_mode_current)" = "$1" ] && return 0
+	if [ "$1" = 3 ]; then
+		yesno "40 CU mode adds ~30 W at the same clock and runs hotter.
+The governor profile caps at 1500 MHz / 900 mV for that reason.
+
+If you see GPU hangs, wrong output or crashes afterwards, some of the
+unlocked WGPs on your board may be bad: mask them under
+\"Advanced: choose WGPs to disable\".
+
+Enable 40 CU mode?" "40 CU mode" || return 0
+	fi
+	backup "$CU_CONF"
+	if grep -q '^options amdgpu .*bc250_cc_write_mode=' "$CU_CONF" 2>/dev/null; then
+		sed -i "s/bc250_cc_write_mode=[0-9]*/bc250_cc_write_mode=$1/" "$CU_CONF"
+	else
+		echo "options amdgpu bc250_cc_write_mode=$1" >> "$CU_CONF"
+	fi
+	NEED_REBOOT=1
+	msg "Saved. $( [ "$1" = 3 ] && echo 'All 40 CUs' || echo 'Stock 24 CUs' ) after the next reboot."
+}
+
+wgp_mask_menu() {
+	local cur args se sh w tag state label sel list
+	cur=",$(mask_current),"
+	args=
+	se=0
+	while [ $se -lt 2 ]; do
+		sh=0
+		while [ $sh -lt 2 ]; do
+			w=0
+			while [ $w -lt 5 ]; do
+				tag="$se.$sh.$w"
+				case $cur in *",$tag,"*) state=on ;; *) state=off ;; esac
+				if [ $w -le 2 ]; then label="SE$se SH$sh WGP$w  (CUs $((w*2)),$((w*2+1)) - stock)"
+				else label="SE$se SH$sh WGP$w  (CUs $((w*2)),$((w*2+1)) - unlocked)"; fi
+				args="$args $tag \"$label\" $state"
+				w=$((w + 1))
+			done
+			sh=$((sh + 1))
+		done
+		se=$((se + 1))
+	done
+
+	sel=$(eval d --title "\"Disable WGPs\"" --separate-output --checklist \
+"\"Tick the WGPs to DISABLE (one WGP = 2 CUs).
+
+Typical use: in 40 CU mode, a board whose unlocked WGP 3 or 4 in some
+shader array fails stability tests. Test one WGP at a time: mask all
+unlocked WGPs but one, run a long benchmark, repeat.\"" 0 0 20 $args) || return 0
+
+	list=$(echo "$sel" | tr '\n' ',' | sed 's/,$//')
+	# Refuse to disable a whole shader array.
+	for sa in 0.0 0.1 1.0 1.1; do
+		n=$(echo "$sel" | grep -c "^$sa\.")
+		[ "$n" -ge 5 ] && { msg "Refusing to disable all 5 WGPs of shader array $sa." "Invalid"; return 0; }
+	done
+
+	backup "$MASK_CONF"
+	if [ -z "$list" ]; then
+		rm -f "$MASK_CONF"
+	else
+		printf '# Written by moraine-setup. Format SE.SH.WGP (1 WGP = 2 CUs).\noptions amdgpu disable_cu=%s\n' "$list" > "$MASK_CONF"
+	fi
+	NEED_REBOOT=1
+	msg "Saved. Disabled WGPs after reboot: ${list:-none}"
+}
+
+# ========================================================== governor ======
+
+# Shipped default: one point = fixed stock clock, no scaling.
+GOV_DEFAULT_POINTS="1500 900"
+
+gov_points() {
+	awk '
+		/^\[\[safe-points\]\]/ { if (in_p && f != "" && v != "") print f, v; in_p = 1; f = ""; v = ""; next }
+		/^\[/ { if (in_p && f != "" && v != "") print f, v; in_p = 0 }
+		in_p && /^[ \t]*frequency[ \t]*=/ { sub(/#.*/, ""); sub(/.*=/, ""); gsub(/[ \t_]/, ""); f = $0 }
+		in_p && /^[ \t]*voltage[ \t]*=/   { sub(/#.*/, ""); sub(/.*=/, ""); gsub(/[ \t_]/, ""); v = $0 }
+		END { if (in_p && f != "" && v != "") print f, v }
+	' "$GOV_CONF" | sort -n
+}
+
+gov_get() {   # section key
+	awk -v s="[$1]" -v k="$2" '
+		/^\[/ { in_s = ($0 == s); next }
+		in_s && $0 ~ "^[ \t]*" k "[ \t]*=" { sub(/#.*/, ""); sub(/.*=/, ""); gsub(/[ \t_]/, ""); print; exit }
+	' "$GOV_CONF"
+}
+
+# Write config.toml: keep every section except the ones we manage.
+gov_write() {   # points_file min max thr thr_rec
+	local out="$TMP/gov.toml"
+	awk '
+		/^\[\[safe-points\]\]/ || /^\[frequency-range\]/ || /^\[temperature\]/ { skip = 1; next }
+		/^\[/ { skip = 0 }
+		!skip
+	' "$GOV_CONF" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' > "$out"
+	{
+		printf '\n# --- managed by moraine-setup ---\n'
+		printf '[frequency-range]\nmin = %s    # MHz\nmax = %s    # MHz\n\n' "$2" "$3"
+		printf '# °C\n[temperature]\nthrottling = %s\nthrottling_recovery = %s\n' "$4" "$5"
+		while read -r f v; do
+			printf '\n[[safe-points]]\nfrequency = %s\nvoltage = %s\n' "$f" "$v"
+		done < "$1"
+	} >> "$out"
+	backup "$GOV_CONF"
+	cat "$out" > "$GOV_CONF"
+}
+
+gov_validate() {   # points_file → error text or empty
+	awk '
+		{ if ($1 < 350 || $1 > 2500) { printf "frequency %s MHz out of range 350-2500\n", $1; bad = 1 }
+		  if ($2 < 650 || $2 > 1150) { printf "voltage %s mV out of range 650-1150\n", $2; bad = 1 }
+		  if (NR > 1 && $2 < pv) { printf "%s MHz has lower voltage (%s mV) than %s MHz (%s mV)\n", $1, $2, pf, pv; bad = 1 }
+		  if (NR > 1 && $1 == pf) { printf "duplicate frequency %s MHz\n", $1; bad = 1 }
+		  pf = $1; pv = $2 }
+		END { if (NR < 1) print "need at least 1 point" }
+	' "$1"
+}
+
+gov_menu() {
+	local pts="$TMP/points" min max thr rec choice items f v err dirty=
+	gov_points > "$pts"
+	min=$(gov_get frequency-range min); max=$(gov_get frequency-range max)
+	thr=$(gov_get temperature throttling); rec=$(gov_get temperature throttling_recovery)
+	: "${min:=500}" "${max:=1500}" "${thr:=85}" "${rec:=75}"
+
+	while :; do
+		items=$(awk '{ printf "%s MHz @ %s mV\\n", $1, $2 }' "$pts")
+		choice=$(d --title "GPU clocks & voltage" --cancel-label "Back" --menu \
+"Voltage/frequency points (the governor interpolates between them;
+a single point means a fixed clock, like the stock board):
+$(printf "$items" | sed 's/^/   /')
+
+Clock range used: $min - $max MHz
+Throttle at $thr °C, recover at $rec °C${dirty:+
+
+(unsaved changes)}" 0 0 0 \
+			add     "Add a frequency/voltage point" \
+			edit    "Edit a point" \
+			remove  "Remove a point" \
+			range   "Set min / max GPU clock" \
+			thermal "Set throttling temperatures" \
+			reset   "Reset to shipped default (fixed 1500 MHz)" \
+			save    "Save and apply") || {
+				[ -n "$dirty" ] && ! yesno "Discard unsaved governor changes?" && continue
+				return 0; }
+
+		case $choice in
+		add)
+			v=$(d --title "Add point" --form "Frequency (MHz) and voltage (mV).
+Voltage must not be lower than at any lower frequency." 0 0 0 \
+				"Frequency (MHz):" 1 1 "" 1 20 6 5 \
+				"Voltage (mV):"    2 1 "" 2 20 6 5) || continue
+			f=$(echo "$v" | sed -n 1p); v=$(echo "$v" | sed -n 2p)
+			is_uint "$f" && is_uint "$v" || { msg "Numbers only." "Invalid"; continue; }
+			[ "$v" -gt 1000 ] && ! yesno "$v mV is above 1000 mV. High voltage raises heat and
+can shorten the chip's life. Continue?" "Warning" && continue
+			grep -v "^$f " "$pts" > "$pts.new"; echo "$f $v" >> "$pts.new"
+			sort -n "$pts.new" > "$pts"; dirty=1 ;;
+		edit|remove)
+			set --
+			while read -r f v; do set -- "$@" "$f" "$v mV"; done < "$pts"
+			f=$(d --title "Select point" --menu "Frequency (MHz)" 0 0 0 "$@") || continue
+			if [ "$choice" = remove ]; then
+				grep -v "^$f " "$pts" > "$pts.new" && mv "$pts.new" "$pts"; dirty=1
+			else
+				v=$(awk -v f="$f" '$1 == f { print $2 }' "$pts")
+				v=$(d --title "Edit $f MHz" --inputbox "Voltage (mV) for $f MHz:" 0 0 "$v") || continue
+				is_uint "$v" || { msg "Numbers only." "Invalid"; continue; }
+				[ "$v" -gt 1000 ] && ! yesno "$v mV is above 1000 mV. Continue?" "Warning" && continue
+				awk -v f="$f" -v v="$v" '$1 == f { $2 = v } { print }' "$pts" > "$pts.new" && mv "$pts.new" "$pts"
+				dirty=1
+			fi ;;
+		range)
+			v=$(d --title "Clock range" --form "The governor moves between these limits based on load.
+40 CU mode: ~1500 MHz is the sustainable point; 2000 MHz reaches mid-90s °C." 0 0 0 \
+				"Min (MHz):" 1 1 "$min" 1 14 6 5 \
+				"Max (MHz):" 2 1 "$max" 2 14 6 5) || continue
+			f=$(echo "$v" | sed -n 1p); v=$(echo "$v" | sed -n 2p)
+			is_uint "$f" && is_uint "$v" && [ "$f" -le "$v" ] || { msg "Need two numbers, min <= max (equal = fixed clock)." "Invalid"; continue; }
+			min=$f; max=$v; dirty=1 ;;
+		thermal)
+			v=$(d --title "Thermal limits" --form "Clocks drop at the throttling temperature and
+come back below the recovery temperature (°C)." 0 0 0 \
+				"Throttle at:" 1 1 "$thr" 1 16 4 3 \
+				"Recover at:"  2 1 "$rec" 2 16 4 3) || continue
+			f=$(echo "$v" | sed -n 1p); v=$(echo "$v" | sed -n 2p)
+			is_uint "$f" && is_uint "$v" && [ "$v" -lt "$f" ] && [ "$f" -le 100 ] ||
+				{ msg "Need recover < throttle <= 100." "Invalid"; continue; }
+			thr=$f; rec=$v; dirty=1 ;;
+		reset)
+			yesno "Go back to the shipped default: fixed 1500 MHz @ 900 mV?" && {
+				echo "$GOV_DEFAULT_POINTS" > "$pts"; min=1500; max=1500; dirty=1; } ;;
+		save)
+			err=$(gov_validate "$pts")
+			[ -n "$err" ] && { msg "$err" "Cannot save"; continue; }
+			f=$(tail -n1 "$pts" | cut -d' ' -f1)
+			[ "$max" -gt "$f" ] && { msg "Max clock $max MHz is above the highest point ($f MHz).
+Add a point for it or lower the max." "Cannot save"; continue; }
+			gov_write "$pts" "$min" "$max" "$thr" "$rec"
+			if gov_restart; then
+				dirty=; msg "Governor config saved and applied."
+			else
+				if yesno "The governor failed to start with the new config:
+
+$(tail -n 8 /var/log/$GOV_SVC.log 2>/dev/null)
+
+Restore the previous config?" "Governor failed"; then
+					cp -p "$GOV_CONF.bak" "$GOV_CONF"; gov_restart
+					gov_points > "$pts"
+				fi
+			fi ;;
+		esac
+	done
+}
+
+gov_restart() {
+	rc-service "$GOV_SVC" restart >/dev/null 2>&1
+	sleep 2
+	rc-service "$GOV_SVC" status >/dev/null 2>&1
+}
+
+# ============================================================ memory ======
+
+gtt_menu() {
+	local total vram gtt res fixed v mode dev pool
+	total=$(awk '/^MemTotal:/ { print int($2/1024) }' /proc/meminfo)
+	dev=$(gpu_dev)
+	vram=$(( $(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0) / 1048576 ))
+	gtt=$(( $(cat "$dev/mem_info_gtt_total" 2>/dev/null || echo 0) / 1048576 ))
+	res=$(conf_get "$GTT_CONF" GTT_RESERVE_MB); : "${res:=1024}"
+	fixed=$(conf_get "$GTT_CONF" GTT_MB)
+	if [ -n "$fixed" ]; then mode="fixed GTT size $fixed MiB"; pool=$fixed
+	else mode="RAM minus $res MiB reserve"; pool=$((total - res)); fi
+
+	v=$(d --title "GPU memory pool (GTT)" --cancel-label "Back" --menu \
+"System RAM visible to Linux: $(hmib "$total")
+VRAM carve-out (BIOS):       $(hmib "$vram")
+GTT pool now:                $(hmib "$gtt")
+Configured:                  $mode  (≈ $(hmib "$pool"))
+
+The GTT pool is system RAM the GPU may use. Whatever is not in the
+pool stays for Linux and llama-server's CPU-side buffers; too little
+risks the OOM killer while a model loads. Applied at next boot." 0 0 0 \
+		512    "Reserve 512 MiB   (aggressive)" \
+		768    "Reserve 768 MiB" \
+		1024   "Reserve 1 GiB     (default)" \
+		1536   "Reserve 1.5 GiB" \
+		2048   "Reserve 2 GiB     (safe)" \
+		res    "Custom reserve..." \
+		fixed  "Custom fixed GTT size..." ) || return 0
+
+	case $v in
+	res)
+		v=$(d --inputbox "Reserve in MiB (256-8192). GTT = $(hmib "$total") minus this:" 0 0 "$res") || return 0
+		is_uint "$v" && [ "$v" -ge 256 ] && [ "$v" -le 8192 ] || { msg "Out of range (256-8192)." "Invalid"; return 0; }
+		gtt_save "$v" "" ;;
+	fixed)
+		v=$(d --inputbox "Fixed GTT size in MiB (1024-$((total - 256))).
+System RAM is $(hmib "$total"); the rest stays for Linux." 0 0 "${fixed:-$((total - res))}") || return 0
+		is_uint "$v" && [ "$v" -ge 1024 ] && [ "$v" -le $((total - 256)) ] ||
+			{ msg "Out of range (1024-$((total - 256)))." "Invalid"; return 0; }
+		if [ $((total - v)) -lt 512 ]; then
+			yesno "That leaves only $((total - v)) MiB for Linux and llama-server's
+CPU-side buffers. Loading a model may get killed by the OOM killer.
+Use it anyway?" "Warning" || return 0
+		fi
+		gtt_save "" "$v" ;;
+	*)  gtt_save "$v" "" ;;
+	esac
+}
+
+gtt_save() {   # reserve fixed (one of them empty)
+	local cur_r cur_f
+	cur_r=$(conf_get "$GTT_CONF" GTT_RESERVE_MB); cur_f=$(conf_get "$GTT_CONF" GTT_MB)
+	[ "$1" = "${cur_r:-1024}" ] && [ -z "$2" ] && [ -z "$cur_f" ] && return 0
+	[ -n "$2" ] && [ "$2" = "$cur_f" ] && return 0
+	backup "$GTT_CONF"
+	cat > "$GTT_CONF" <<EOT
+# /etc/conf.d/moraine-gtt — written by moraine-setup, applied before amdgpu loads.
+# GTT pool = MemTotal - GTT_RESERVE_MB, unless GTT_MB (fixed size) is set.
+GTT_RESERVE_MB="${1:-${cur_r:-1024}}"
+GTT_MB="$2"
+EOT
+	NEED_REBOOT=1
+	if [ -n "$2" ]; then msg "GTT pool fixed at $(hmib "$2") from the next boot."
+	else msg "GTT pool = RAM minus $1 MiB from the next boot."; fi
+}
+
+# ======================================================= llama wizard =====
+
+# --- model metadata ---
+
+# PreonStar's BCQ format is a folder (bcq.json, config.json, *.safetensors,
+# ple_ngram.bin), not a GGUF file. Only PreonStar runs it.
+is_bcq() { [ -d "$1" ] && [ -f "$1/bcq.json" ] && [ -f "$1/config.json" ]; }
+model_exists() { [ -f "$1" ] || is_bcq "$1"; }
+
+# MI_* from a BCQ folder's config.json (Hugging Face layout). The arch is
+# reported as qwen4exp, like the GGUF conversion of the same model.
+bcq_meta() {   # dir
+	local c="$1/config.json"
+	j() { jq -r "(.text_config // .) | $1 // empty" "$c" 2>/dev/null; }
+	MI_BCQ=1 MI_ARCH=qwen4exp MI_NAME=$(basename "$1")
+	MI_CTX=$(j .max_position_embeddings) MI_LAYERS=$(j .num_hidden_layers)
+	MI_EMBD=$(j .hidden_size) MI_HEADS=$(j .num_attention_heads)
+	MI_KVH=$(j .num_key_value_heads) MI_KL=$(j .head_dim) MI_VL=$MI_KL
+	MI_FAI=$(j .full_attention_interval) MI_EXPERTS=$(j .num_experts)
+	MI_VOCAB=$(j .vocab_size)
+	[ -n "$MI_LAYERS" ] && [ -n "$MI_EMBD" ]
+}
+
+model_meta() {   # path → sets MI_* variables
+	local info="$TMP/meta" arch
+	MI_ARCH= MI_NAME= MI_CTX= MI_LAYERS= MI_EMBD= MI_HEADS= MI_KVH= MI_KL= MI_VL=
+	MI_SWA= MI_SWA_PAT= MI_FAI= MI_LORA= MI_ROPE= MI_VOCAB= MI_EXPERTS= MI_SSM=
+	MI_LOOP_S= MI_LOOP_E= MI_LOOP_N= MI_BCQ=
+	if is_bcq "$1"; then bcq_meta "$1"; return; fi
+	"$GGUF_INFO" "$1" > "$info" 2>/dev/null || return 1
+	g() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' "$info"; }
+	arch=$(g general.architecture)
+	MI_ARCH=$arch
+	MI_NAME=$(g general.name)
+	MI_CTX=$(g "$arch.context_length")
+	MI_LAYERS=$(g "$arch.block_count")
+	MI_EMBD=$(g "$arch.embedding_length")
+	MI_HEADS=$(g "$arch.attention.head_count" | cut -d, -f1)
+	MI_KVH=$(g "$arch.attention.head_count_kv")
+	MI_KL=$(g "$arch.attention.key_length")
+	MI_VL=$(g "$arch.attention.value_length")
+	MI_SWA=$(g "$arch.attention.sliding_window")
+	MI_SWA_PAT=$(g "$arch.attention.sliding_window_pattern")
+	MI_FAI=$(g "$arch.full_attention_interval")
+	MI_LORA=$(g "$arch.attention.kv_lora_rank")
+	MI_ROPE=$(g "$arch.rope.dimension_count")
+	MI_EXPERTS=$(g "$arch.expert_count")
+	MI_SSM=$(g "$arch.ssm.state_size")
+	MI_VOCAB=$(g tokenizer.ggml.tokens | sed -n 's/<array:[0-9]*:\([0-9]*\)>/\1/p')
+	# Inkling 2 Mini (inkling2_loop) runs layers [start, end) several times:
+	# 24 stored blocks, 48 logical layers, each with its own KV cache.
+	if [ "$arch" = inkling2_loop ]; then
+		MI_LOOP_S=$(g "$arch.loop.start") MI_LOOP_E=$(g "$arch.loop.end") MI_LOOP_N=$(g "$arch.loop.count")
+	fi
+	return 0
+}
+
+# Size of a model in MiB, summing split shards (-00001-of-0000N.gguf) or
+# the files of a BCQ folder.
+# stat -L follows symlinks (du reported the size of the link itself).
+model_size_mib() {
+	local total=0 f
+	if [ -d "$1" ]; then
+		find -L "$1" -type f -exec stat -c %s {} + 2>/dev/null |
+			awk '{ t += $1 } END { printf "%d\n", (t + 524288) / 1048576 }'
+		return
+	fi
+	case $1 in
+	*-00001-of-*.gguf)
+		for f in "${1%-00001-of-*.gguf}"-*-of-*.gguf; do
+			total=$((total + $(stat -L -c %s "$f" 2>/dev/null || echo 0)))
+		done ;;
+	*) total=$(stat -L -c %s "$1" 2>/dev/null || echo 0) ;;
+	esac
+	echo $(( (total + 524288) / 1048576 ))
+}
+
+# Qwen4 (and Flash Next) GGUFs keep their per-layer n-gram embedding
+# table, 11 GB for Qwen4, in a shard of its own. The engines read it from
+# disk a few rows per token (llama.cpp with -lzm on), so it costs no GPU
+# memory. True if this shard holds nothing else.
+ngram_shard() {   # shard.gguf
+	"$GGUF_INFO" -t "$1" 2>/dev/null |
+		awk -F'\t' '$1 == "tensor" { n++; if ($2 !~ /^per_layer_token_embd/) o++ } END { exit !(n > 0 && o == 0) }'
+}
+
+# Weights a model keeps in GPU memory (MiB): the file size, minus what the
+# engines read from disk on demand (n-gram tables; BCQ's mmap'd token
+# embedding). BCQ: the manifest's resident total (+ the MTP head with MTP
+# on); for packs without one, trunk + experts + MTP head + about a third of
+# head.safetensors (the rest is the BF16 token embedding, kept in host
+# memory) - PreonStar's figures are 11.97 GiB, 12.23 GiB with MTP.
+model_mem_mib() {   # path [mtp on/off]
+	local t=0 f r
+	if is_bcq "$1"; then
+		# bcq.json states it (budget_bytes.resident_total, the bcq-quant
+		# packer's figure); the MTP head comes on top when it is used.
+		r=$(jq -r '.budget_bytes.resident_total // empty' "$1/bcq.json" 2>/dev/null)
+		if is_uint "$r" && [ "$r" -gt 0 ]; then
+			[ "${2:-off}" = on ] && [ -f "$1/mtp.safetensors" ] && r=$((r + $(stat -L -c %s "$1/mtp.safetensors")))
+			echo $(( (r + 524288) / 1048576 ))
+			return
+		fi
+		find -L "$1" -maxdepth 1 -type f -name '*.safetensors' -exec stat -c '%n %s' {} + 2>/dev/null |
+			awk -v mtp="${2:-off}" '{ s = $2
+				if ($1 ~ /\/head\.safetensors$/) s /= 3
+				if ($1 ~ /\/mtp\.safetensors$/ && mtp != "on") s = 0
+				t += s } END { printf "%d\n", t / 1048576 + 0.5 }'
+		return
+	fi
+	case $1 in
+	*-00001-of-*.gguf)
+		for f in "${1%-00001-of-*.gguf}"-*-of-*.gguf; do
+			ngram_shard "$f" && continue
+			t=$((t + $(stat -L -c %s "$f" 2>/dev/null || echo 0)))
+		done
+		echo $(( (t + 524288) / 1048576 )) ;;
+	*) model_size_mib "$1" ;;
+	esac
+}
+
+# Does the model read an n-gram table from disk for every token (Qwen4,
+# Flash Next)? Then the drive's random-read speed sets the token rate.
+model_reads_ngrams() {   # path
+	is_bcq "$1" && return 0
+	case $1 in *-00001-of-*.gguf) ;; *) return 1 ;; esac
+	local f
+	for f in "${1%-00001-of-*.gguf}"-*-of-*.gguf; do ngram_shard "$f" && return 0; done
+	return 1
+}
+
+# Qwen4's draft head for PreonStar with a GGUF model: a separate
+# mtp-*.gguf next to the model (APEX repos). BCQ has mtp.safetensors
+# inside its folder; QuarkStar uses the head inside unsloth's GGUF.
+mtp_for() {   # model -> mtp gguf (or nothing)
+	local f
+	for f in "$(dirname "$1")"/mtp-*.gguf "$(dirname "$1")"/mtp-*.GGUF; do
+		[ -f "$f" ] && { echo "$f"; return 0; }
+	done
+	return 0
+}
+
+kv_bytes() {   # type → bytes per element (x10000, integer)
+	case $1 in
+	f16|bf16) echo 20000 ;; q8_0) echo 10625 ;; q5_1) echo 7500 ;;
+	q5_0) echo 6875 ;; q4_1) echo 6250 ;; q4_0|iq4_nl) echo 5625 ;; *) echo 20000 ;;
+	esac
+}
+
+# KV cache MiB for a context size. Echoes "MiB note".
+kv_mib() {   # ctx ktype vtype
+	awk -v ctx="$1" -v bk="$(kv_bytes "$2")" -v bv="$(kv_bytes "$3")" \
+	    -v L="$MI_LAYERS" -v embd="$MI_EMBD" -v heads="$MI_HEADS" -v kvh="$MI_KVH" \
+	    -v kl="$MI_KL" -v vl="$MI_VL" -v swa="$MI_SWA" -v pat="$MI_SWA_PAT" -v fai="$MI_FAI" \
+	    -v lora="$MI_LORA" -v rope="$MI_ROPE" -v arch="$MI_ARCH" -v ub="${M_UB:-512}" \
+	    -v swafull="$A_swa" -v loops="$MI_LOOP_S,$MI_LOOP_E,$MI_LOOP_N" '
+	BEGIN {
+		if (L == "" || L == 0) { print 0, "unknown"; exit }
+		if (heads == "" || heads == 0) heads = 1
+		if (kl == "") kl = (embd != "" ? embd / heads : 128)
+		if (vl == "") vl = kl
+		note = ""
+		# per-layer KV head counts
+		n = split(kvh, a, ",")
+		for (i = 1; i <= L; i++) h[i] = (n > 1 ? a[i] + 0 : (kvh == "" ? heads : kvh + 0))
+		# hybrid (recurrent + attention): only every Nth layer has KV
+		if (fai != "" && fai > 0 && n <= 1) {
+			for (i = 1; i <= L; i++) if (i % fai != 0) h[i] = 0
+			note = "hybrid: KV only on attention layers"
+		} else if (n > 1) {
+			z = 0; for (i = 1; i <= L; i++) if (h[i] == 0) z++
+			if (z) note = "hybrid: KV only on attention layers"
+		}
+		# sliding-window layers keep only window+ubatch tokens
+		p = 0
+		if (swa != "" && swa > 0) {
+			if (pat != "" && pat !~ /,/) p = pat + 0
+			else if (arch ~ /^gemma3/) p = 6
+			else if (arch ~ /^gpt-oss/ || arch == "gptoss") p = 2
+		}
+		# per-layer pattern (1 = sliding window), e.g. Inkling 2 Mini
+		np = (swa != "" && swa > 0 && pat ~ /,/) ? split(pat, sw, ",") : 0
+		if (swafull == "on" && swa != "" && swa > 0) { p = 0; np = 0; fullswa = 1 }
+		# looped layers (Inkling): start,end,count
+		split(loops, lp, ",")
+		tot = 0; nsw = 0; nfull = 0
+		for (i = 1; i <= L; i++) {
+			if (h[i] == 0) continue
+			m = (lp[3] > 1 && i - 1 >= lp[1] && i - 1 < lp[2]) ? lp[3] : 1
+			t = ctx
+			if (np > 0) {
+				if (sw[i] + 0) { t = (swa + ub < ctx ? swa + ub : ctx); nsw += m } else nfull += m
+			} else if (p > 0 && (i % p) != 0) { t = (swa + ub < ctx ? swa + ub : ctx) }
+			t *= m
+			if (lora != "" && lora > 0)          # MLA: compressed latent cache
+				tot += t * (lora + rope) * bk / 10000
+			else
+				tot += t * h[i] * (kl * bk + vl * bv) / 10000
+		}
+		if (np > 0) note = (note ? note "; " : "") "sliding window " swa " on " nsw "/" (nsw + nfull) " layers"
+		else if (p > 0) note = (note ? note "; " : "") "sliding window " swa " on " (p-1) "/" p " layers"
+		else if (fullswa) note = (note ? note "; " : "") "full-size sliding-window cache"
+		else if (swa != "" && swa > 0) note = (note ? note "; " : "") "sliding window: estimate is an upper bound"
+		if (lora != "" && lora > 0) note = "MLA latent cache"
+		printf "%d %s\n", tot / 1048576 + 0.5, note
+	}'
+}
+
+compute_mib() {   # rough compute-buffer estimate for the current ubatch
+	awk -v ub="${M_UB:-512}" -v e="${MI_EMBD:-4096}" -v v="${MI_VOCAB:-150000}" \
+	    'BEGIN { printf "%d\n", (ub * (e * 4 * 8 + v * 4)) / 1048576 + 256 }'
+}
+
+# --- advanced llama.cpp options -------------------------------------------
+# id|type|flag(s)|choices|label|vram|description
+#   bool: flag added when on      tri: "--on,--off" (default = llama.cpp's)
+#   int/num: flag VALUE           choice: flag VALUE, choices "value=label ..."
+# Values live in A_<id>; empty means "llama.cpp default" (flag not passed).
+ADV_TABLE='sleep|int|--sleep-idle-seconds||Unload when idle (seconds)|frees all when idle|After this many seconds without requests the server unloads the model and its KV cache, and reloads on the next request. While asleep the model uses no GPU memory at all; the first request afterwards waits while the model loads again. Empty = never.
+nkvo|bool|--no-kv-offload||KV cache in system RAM|moves KV off the GPU pool|Keeps the KV cache in normal system memory instead of GPU memory. On the BC-250 both are the same RAM chips, so this only helps when the GTT pool is full but the Linux reserve has room. Prompt processing and generation get much slower. Rarely worth it here.
+swa|bool|--swa-full||Full-size sliding-window cache|costs a lot (SWA models)|Sliding-window models (Gemma 3, gpt-oss, ...) normally keep only the window for most layers. Full size keeps the whole context on every layer: prompts can be reused much better, but the KV cache becomes several times bigger. The memory estimate accounts for it.
+mmcpu|bool|--no-mmproj-offload||Vision projector on CPU|saves the projector size|Runs the image encoder on the CPU instead of the GPU. Saves its size in GPU memory; images take much longer to process. Only matters when image input is enabled.
+cpumoe|int|--n-cpu-moe||MoE experts on CPU (layers)|saves expert weights|For Mixture-of-Experts models: keep the expert weights of the first N layers on the CPU. Frees that part of GPU memory, but the 6-core CPU is far slower than the GPU, so every token gets slower. Use it only to squeeze a model in that otherwise does not fit.
+unified|tri|--kv-unified,--no-kv-unified||One KV buffer for all slots|no change in total|With several parallel slots, share one KV buffer instead of splitting the context evenly per slot: a busy slot can use context an idle one is not using. Same total size.
+reuse|int|--cache-reuse||Reuse cached prompt chunks (tokens)|none|Reuse matching pieces of earlier prompts (at least N tokens long) by shifting the KV cache, instead of recomputing them. Speeds up chats where earlier messages are edited or trimmed. Try 256. Empty = off.
+shift|tri|--context-shift,--no-context-shift||Context shift when full|none|When a conversation fills the context, drop the oldest tokens and keep generating instead of stopping with an error.
+budget|int|--reasoning-budget||Thinking budget (tokens)|none|For reasoning models: maximum number of thinking tokens before the model must answer. -1 = unlimited, 0 = no thinking. Shorter budgets answer faster.
+npredict|int|-n||Max tokens per reply|none|Upper limit for the length of one reply when the client does not set one. -1 = unlimited.
+topk|int|--top-k||Top-k sampling|none|Default for clients that do not send their own: only the k most likely next tokens are considered. Lower = more focused, higher = more varied.
+topp|num|--top-p||Top-p sampling|none|Default for clients that do not send their own: consider the smallest set of tokens whose probabilities add up to p (e.g. 0.95).
+minp|num|--min-p||Min-p sampling|none|Default for clients that do not send their own: drop tokens less likely than p times the most likely one (e.g. 0.05). Good at cutting nonsense without making output bland.
+repeat|num|--repeat-penalty||Repeat penalty|none|Default penalty for repeating recent tokens (1.0 = off, 1.1 = mild). Helps models that loop.
+presence|num|--presence-penalty||Presence penalty|none|Default penalty for tokens that already appeared at all (0 = off). Nudges the model towards new topics.
+seed|int|--seed||Random seed|none|Fixed seed for reproducible answers (with the same prompt and settings). Empty = random.
+threads|int|-t||CPU threads|none|CPU threads for the parts that do not run on the GPU (tokenizing, sampling, anything left on the CPU). Empty = automatic.
+prio|choice|--prio|-1=low 0=normal 1=medium 2=high|Process priority|none|Scheduling priority of llama-server. Higher keeps generation smooth if something else runs on the box; there is little else running on Moraine.
+warmup|tri|--warmup,--no-warmup||Warm-up run at start|none|Runs one empty pass right after loading so the first real request is fast. Off = ready a few seconds sooner, first request slower.
+rope|choice|--rope-scaling|none=none linear=linear yarn=yarn|RoPE scaling|indirect: bigger context = bigger KV|How positions are scaled when running beyond the context the model was trained for. yarn is the usual choice for stretching context; the KV cache still grows with the context you set.
+fitmargin|int|--fit-target||Auto-context margin (MiB)|more margin = smaller auto context|Only used when context length is "Auto": how much GPU memory to leave free when llama.cpp picks the context size. Raise it if auto-sized contexts run out of memory later.
+metrics|bool|--metrics||Prometheus metrics endpoint|none|Serves /metrics for monitoring tools (Prometheus, Grafana, Home Assistant). No effect on memory.
+timeout|int|--timeout||Request timeout (seconds)|none|How long the server waits on a single request before giving up. Empty = llama.cpp default (600 s).'
+
+adv_ids() { printf '%s\n' "$ADV_TABLE" | cut -d'|' -f1; }
+adv_field() { printf '%s\n' "$ADV_TABLE" | awk -F'|' -v id="$1" -v n="$2" '$1 == id { print $n; exit }'; }
+adv_get() { eval "printf %s \"\${A_$1}\""; }
+adv_set() { eval "A_$1=\$2"; }
+adv_reset() { local i; for i in $(adv_ids); do adv_set "$i" ""; done; }
+
+# Options that only make sense for the current model / settings.
+adv_relevant() {
+	case $1 in
+		mmcpu)   [ -n "$M_MMPROJ" ] ;;
+		cpumoe)  [ -n "$MI_EXPERTS" ] && [ "${MI_EXPERTS:-0}" -gt 0 ] ;;
+		swa)     [ -n "$MI_SWA" ] ;;
+		unified) [ "${M_NP:-1}" -gt 1 ] ;;
+		fitmargin) [ "$M_CTX" = auto ] ;;
+		*) return 0 ;;
+	esac
+}
+
+adv_show() {   # id -> value as shown in lists
+	local v t
+	v=$(adv_get "$1"); t=$(adv_field "$1" 2)
+	[ -z "$v" ] && { echo "default"; return; }
+	case $t in
+		choice) adv_field "$1" 4 | tr ' ' '\n' | awk -F= -v v="$v" '$1 == v { print $2; exit }' ;;
+		*) echo "$v" ;;
+	esac
+}
+
+adv_args() {
+	local i v t f on off
+	for i in $(adv_ids); do
+		v=$(adv_get "$i"); [ -n "$v" ] || continue
+		t=$(adv_field "$i" 2); f=$(adv_field "$i" 3)
+		case $t in
+			bool) [ "$v" = on ] && printf ' %s' "$f" ;;
+			tri)  on=${f%,*} off=${f#*,}
+			      [ "$v" = on ] && printf ' %s' "$on"; [ "$v" = off ] && printf ' %s' "$off" ;;
+			*)    printf ' %s %s' "$f" "$v" ;;
+		esac
+	done
+}
+
+adv_edit() {   # id
+	local id=$1 t label vram desc v cur text h n
+	t=$(adv_field "$id" 2); label=$(adv_field "$id" 5)
+	vram=$(adv_field "$id" 6); desc=$(adv_field "$id" 7)
+	cur=$(adv_get "$id")
+	text="$desc
+
+GPU memory: $vram"
+	# dialog can't auto-size long prompts reliably: size the box ourselves
+	n=$(printf '%s\n' "$text" | fold -s -w 66 | wc -l)
+	case $t in
+	bool|tri|choice)
+		if [ "$t" = bool ]; then set -- default "Off (llama.cpp default)" on "On"
+		elif [ "$t" = tri ]; then set -- default "llama.cpp default" on "On" off "Off"
+		else
+			set -- default "llama.cpp default"
+			for c in $(adv_field "$id" 4); do set -- "$@" "${c%%=*}" "${c#*=}"; done
+		fi
+		h=$((n + $# / 2 + 8))
+		v=$(d --title "$label" --default-item "${cur:-default}" --menu "$text" \
+			"$h" 72 $(( $# / 2 )) "$@") || return 0
+		[ "$v" = default ] && v= ;;
+	int|num)
+		h=$((n + 10))
+		v=$(d --title "$label" --inputbox "$text
+
+Value (empty = llama.cpp default):" "$h" 72 "$cur") || return 0
+		v=$(printf %s "$v" | tr -d ' ')
+		if [ -n "$v" ]; then
+			if [ "$t" = int ]; then
+				echo "$v" | grep -qE '^-?[0-9]+$' || { msg "Whole number, please." "Invalid"; return 0; }
+			else
+				echo "$v" | grep -qE '^-?[0-9]+(\.[0-9]+)?$' || { msg "Number, please (e.g. 0.95)." "Invalid"; return 0; }
+			fi
+		fi ;;
+	esac
+	adv_set "$id" "$v"
+}
+
+step_advanced() {
+	local choice i set_n
+	# QuarkStar's options are in step 4 (and "Extra args")
+	star && { wz_skip; return; }
+	while :; do
+		set --
+		set_n=0
+		for i in $(adv_ids); do
+			adv_relevant "$i" || continue
+			[ -n "$(adv_get "$i")" ] && set_n=$((set_n + 1))
+			set -- "$@" "$i" "$(printf '%-32.32s %-10.10s GPU mem: %s' "$(adv_field "$i" 5)" "$(adv_show "$i")" "$(adv_field "$i" 6)")"
+		done
+		choice=$(d --title "Step 6/7: Advanced llama.cpp options" --cancel-label "Back" \
+			--ok-label "Change" --extra-button --extra-label "Next" --menu \
+"Optional. Everything left at 'default' uses llama.cpp's own default.
+Select an option to see what it does and how it affects GPU memory.
+$set_n option(s) changed. Choose \"Next\" when done." \
+			$(menu_dims 3 $(( $# / 2 )) 0) "$@")
+		case $? in
+			0) adv_edit "$choice" ;;
+			3) return 0 ;;          # Next
+			*) return 1 ;;          # Back / Esc
+		esac
+	done
+}
+
+# --- wizard state ---
+
+state_load() {   # [file]  default: the wizard state (= active configuration)
+	local f=${1:-$STATE}
+	M_PATH= M_MMPROJ= M_CTX=16384 M_KV=q8_0/q8_0 M_FA=on M_NP=1 M_UB=512 M_LM=dio
+	M_REASON=auto M_CTXCP= M_ALIAS= M_PORT=8080 M_APIKEY= M_TEMP= M_EXTRA= M_WEBUI=off
+	M_ENGINE=llama Q_MTP=off Q_SSD=off Q_SSDCACHE= Q_PREFILL= Q_SESS=1 Q_WARM=off Q_KVDISK=
+	P_NAME=
+	adv_reset
+	[ -f "$f" ] && . "$f"
+	if [ -z "$1" ]; then
+		# fall back to what the service currently uses
+		[ -z "$M_PATH" ] && M_PATH=$(conf_get "$LLAMA_CONF" LLAMA_MODEL)
+		[ -n "$(conf_get "$LLAMA_CONF" LLAMA_PORT)" ] && [ ! -f "$STATE" ] && M_PORT=$(conf_get "$LLAMA_CONF" LLAMA_PORT)
+	fi
+	return 0
+}
+
+state_save() {   # [file]  default: the wizard state
+	local f=${1:-$STATE} i
+	mkdir -p "${f%/*}"
+	{
+		echo "# moraine-setup: model + llama-server settings${P_NAME:+ (profile $P_NAME)}"
+		echo "P_NAME='$P_NAME'"
+		for i in M_PATH M_MMPROJ M_CTX M_KV M_FA M_NP M_UB M_LM M_REASON M_CTXCP \
+		         M_ALIAS M_PORT M_APIKEY M_TEMP M_EXTRA M_WEBUI \
+		         M_ENGINE Q_MTP Q_SSD Q_SSDCACHE Q_PREFILL Q_SESS Q_WARM Q_KVDISK; do
+			eval "printf \"%s='%s'\\n\" \"\$i\" \"\$$i\""
+		done
+		for i in $(adv_ids); do
+			printf "A_%s='%s'\n" "$i" "$(adv_get "$i")"
+		done
+	} > "$f"
+	chmod 600 "$f"
+}
+
+# --- step 1: model ---
+
+# Is FILE on a USB-attached disk?
+on_usb() {
+	local part disk
+	part=$(df -P "$1" 2>/dev/null | awk 'NR==2 { print $1 }'); part=${part##*/}
+	[ -e "/sys/class/block/$part" ] || return 1
+	readlink -f "/sys/class/block/$part" | grep -q '/usb[0-9]'
+}
+
+# Folders scanned for models, in display order. /models is a symlink to
+# /srv/models on this image; duplicates are removed by real path.
+model_roots() {
+	local m
+	for m in /models /srv/models; do [ -d "$m" ] && echo "$m"; done
+	for m in /media/* /mnt/*; do [ -d "$m" ] && grep -qs " $m " /proc/mounts && echo "$m"; done
+}
+
+# Vision projector for a model: *mmproj*.gguf in the same folder, the one
+# whose name shares the longest prefix with the model's (several models
+# in one folder each bring their own projector).
+mmproj_for() {   # model -> projector path (or nothing)
+	local m b best= bl=-1 f n
+	m=$(basename "$1")
+	for f in "$(dirname "$1")"/*mmproj*.gguf "$(dirname "$1")"/*MMPROJ*.gguf "$1"/*mmproj*.gguf; do
+		[ -f "$f" ] || continue
+		b=$(basename "$f")
+		n=$(awk -v a="$m" -v b="$b" 'BEGIN { n = 0; while (n < length(a) && substr(a, n + 1, 1) == substr(b, n + 1, 1)) n++; print n }')
+		[ "$n" -gt "$bl" ] && { best=$f; bl=$n; }
+	done
+	[ -n "$best" ] && echo "$best"
+	return 0
+}
+
+# Short, readable label for a model file: name without .gguf / shard suffix.
+model_label() {
+	basename "$1" .gguf | sed 's/-00001-of-[0-9]*$//'
+}
+model_label_bcq() { is_bcq "$1" && echo "$(basename "$1") (BCQ)" || model_label "$1"; }
+
+# Where a path lives, for display: "/models", "USB: STICKNAME", ...
+place_of() {
+	case $1 in
+	/models/*|/srv/models/*) echo "models" ;;
+	/media/*) local r=${1#/media/}; echo "USB:${r%%/*}" ;;
+	/mnt/*) local r=${1#/mnt/}; echo "mnt:${r%%/*}" ;;
+	*) dirname "$1" ;;
+	esac
+}
+
+list_models() {   # → "path<TAB>size_mib" for every candidate, deduplicated
+	local seen="$TMP/seen" r p real
+	: > "$seen"
+	# GGUF files (not projectors, draft heads or later shards) and BCQ
+	# folders (PreonStar), but not unfinished downloads
+	for r in $(model_roots); do
+		find -L "$r" -maxdepth 5 -type f -iname '*.gguf' 2>/dev/null
+		find -L "$r" -maxdepth 5 -type f -name bcq.json 2>/dev/null | sed 's#/bcq.json$##'
+	done | grep -viE 'mmproj|(^|/)(old_)?mtp-[^/]*$|-0000[2-9]-of-|-000[1-9][0-9]-of-|\.download(/|$)' |
+	while read -r p; do
+		real=$(readlink -f "$p")
+		grep -qxF "$real" "$seen" && continue
+		echo "$real" >> "$seen"
+		printf '%s\t%s\n' "$p" "$(model_size_mib "$p")"
+	done
+}
+
+# Mount every unmounted data partition read-only under /media/<label>.
+# Quiet; echoes how many were mounted.
+automount_drives() {
+	local dev name type label n=0
+	for dev in /dev/sd[a-z][0-9]* /dev/sd[a-z] /dev/nvme*n*p[0-9]* /dev/mmcblk*p[0-9]*; do
+		[ -b "$dev" ] || continue
+		grep -qs "^$dev " /proc/mounts && continue
+		type=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
+		case $type in vfat|exfat|ext4|ext3|ext2|ntfs|xfs|btrfs) ;; *) continue ;; esac
+		label=$(blkid -o value -s LABEL "$dev" 2>/dev/null)
+		case $label in MORAINE|moraine-root) continue ;; esac
+		name=$(echo "${label:-${dev##*/}}" | tr -c 'A-Za-z0-9._-\n' '_')
+		mkdir -p "/media/$name"
+		[ "$type" = ntfs ] && type=ntfs3
+		if mount -o ro -t "$type" "$dev" "/media/$name" 2>/dev/null; then
+			n=$((n + 1))
+		else
+			rmdir "/media/$name" 2>/dev/null
+		fi
+	done
+	echo "$n"
+}
+
+copy_to_models() {   # path → copies (with progress) and updates M_PATH
+	local src="$1" size free files f
+	size=$(model_size_mib "$src")
+	free=$(df -m "$MODEL_DIR" 2>/dev/null | awk 'NR==2 { print $4 }')
+	[ "$size" -ge "${free:-999999999}" ] && { msg "Not enough space in /models ($(hmib "$free") free, need $(hmib "$size"))." "Copy"; return 1; }
+	case $src in
+	*-00001-of-*.gguf) files=$(ls "${src%-00001-of-*.gguf}"-*-of-*.gguf) ;;
+	*) files=$src ;;
+	esac
+	(
+		for f in $files; do cp -r "$f" "$MODEL_DIR/" & done   # -r: BCQ folders
+		while [ -n "$(jobs -p)" ]; do
+			cur=0; for f in $files; do s=$(du -sm "$MODEL_DIR/${f##*/}" 2>/dev/null | cut -f1); cur=$((cur + ${s:-0})); done
+			echo $((cur * 100 / (size + 1))); sleep 1
+		done
+		wait; echo 100
+	) | d --title "Copying" --gauge "Copying $(basename "$src") to /models ..." 8 70 0
+	M_PATH="$MODEL_DIR/$(basename "$src")"
+	sync
+}
+
+# Mount the drive holding $1 at boot (fstab, read-only, nofail) so the
+# model can stay on the USB drive.
+mount_at_boot() {
+	local path="$1" mp dev uuid type
+	mp=$(df -P "$path" | awk 'NR==2 { print $6 }')
+	dev=$(df -P "$path" | awk 'NR==2 { print $1 }')
+	uuid=$(blkid -o value -s UUID "$dev" 2>/dev/null)
+	type=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
+	[ -n "$uuid" ] && [ -n "$mp" ] || { msg "Could not identify the drive holding this file." "Mount at boot"; return 1; }
+	[ "$type" = ntfs ] && type=ntfs3
+	backup /etc/fstab
+	grep -v " $mp " /etc/fstab > "$TMP/fstab"
+	# noauto: USB drives often enumerate after localmount runs; the
+	# llama-server service mounts this entry itself and waits for it.
+	printf 'UUID=%s  %s  %s  ro,noauto  0 0\n' "$uuid" "$mp" "$type" >> "$TMP/fstab"
+	cat "$TMP/fstab" > /etc/fstab
+	mkdir -p "$mp"
+	return 0
+}
+
+# Height for a dialog menu list: all items if they fit, else scroll.
+term_rows() { local r; r=$(stty size < /dev/tty 2>/dev/null | cut -d' ' -f1); echo "${r:-24}"; }
+# "HEIGHT WIDTH LISTHEIGHT" for a menu with TEXT_LINES of prompt and N items
+menu_dims() {
+	local rows lh h
+	rows=$(term_rows)
+	lh=$2; h=$(( $1 + $2 + 7 ))
+	[ $h -gt $((rows - 2)) ] && { h=$((rows - 2)); lh=$((h - $1 - 7)); }
+	[ $lh -lt 3 ] && lh=3
+	echo "$h ${3:-78} $lh"
+}
+
+# Folder browser: only folders that contain models (up to 4 levels down)
+# and the .gguf files themselves. Enter opens a folder or picks a model.
+browse_models() {
+	local dir="${1:-/}" list="$TMP/browse" choice i n p
+	while :; do
+		: > "$list"
+		set --
+		i=0
+		[ "$dir" != / ] && { i=$((i + 1)); echo "$(dirname "$dir")" >> "$list"; set -- "$i" "..  (up one level)"; }
+		for p in "${dir%/}"/*; do
+			[ -d "$p" ] || continue
+			case ${p##*/} in proc|sys|dev|run|lost+found|boot|usr|lib|bin|sbin|etc|var|tmp) [ "$dir" = / ] && continue ;; esac
+			n=$(find -L "$p" -maxdepth 4 -type f -iname '*.gguf' 2>/dev/null | grep -viEc 'mmproj|-0000[2-9]-of-|-000[1-9][0-9]-of-')
+			[ "$n" -gt 0 ] || continue
+			i=$((i + 1)); echo "$p" >> "$list"
+			set -- "$@" "$i" "$(printf '%-44.44s %s' "${p##*/}/" "$n model(s)")"
+		done
+		for p in "${dir%/}"/*.gguf "${dir%/}"/*.GGUF; do
+			[ -f "$p" ] || continue
+			case $p in *mmproj*|*-0000[2-9]-of-*|*-000[1-9][0-9]-of-*) continue ;; esac
+			i=$((i + 1)); echo "$p" >> "$list"
+			set -- "$@" "$i" "$(printf '%-44.44s %9s' "$(model_label "$p")" "$(hmib "$(model_size_mib "$p")")")"
+		done
+		[ $i -le 1 ] && [ "$dir" != / ] && set -- "$@" "0" "(no models below this folder)"
+		[ $i -eq 0 ] && set -- "0" "(no models found anywhere)"
+		choice=$(d --title "Browse: $dir" --cancel-label "Back" \
+			--default-item "$( [ $i -ge 2 ] && echo 2 || echo 1 )" --menu \
+"Folders shown contain models. Enter opens a folder or picks a model." \
+			$(menu_dims 1 $(( $# / 2 )) 76) "$@") || return 1
+		[ "$choice" = 0 ] && continue
+		p=$(sed -n "${choice}p" "$list")
+		if [ -d "$p" ]; then dir=$p; else M_PATH=$p; return 0; fi
+	done
+}
+
+step_model() {
+	local list="$TMP/models" i choice p size n drives def
+	drives=$(automount_drives)
+	while :; do
+		list_models > "$list"
+		n=$(wc -l < "$list")
+		set --
+		i=0
+		def=
+		while IFS="$(printf '\t')" read -r p size; do
+			i=$((i + 1))
+			[ "$p" = "$M_PATH" ] && def=$i
+			set -- "$@" "$i" "$(printf '%-40.40s %9s  %s' "$(model_label_bcq "$p")" "$(hmib "$size")" "$(place_of "$p")")"
+		done < "$list"
+		[ "$n" -eq 0 ] && set -- "none" "(no models found - copy .gguf files (or BCQ folders) to /models, or use a USB drive)"
+		set -- "$@" \
+			"-" "-----------------------------------------------" \
+			"R" "Rescan (after plugging in a USB drive)" \
+			"B" "Browse folders..." \
+			"D" "Download (Hugging Face search or URL)..."
+
+		choice=$(d --title "Step 1/7: Choose a model" --cancel-label "Back" \
+			${def:+--default-item "$def"} --menu \
+"$n model(s) found in /models and on USB drives$( [ "$drives" -gt 0 ] && echo " ($drives drive(s) mounted read-only)").
+GPU memory for llama.cpp: $(hmib "$(gpu_budget_mib)")
+
+$(printf '     %-40s %9s  %s' "MODEL" "SIZE" "WHERE")" $(menu_dims 4 $(( $# / 2 )) 78) "$@") || return 1
+
+		case $choice in
+		none|-) continue ;;
+		R) n=$(automount_drives); drives=$((drives + n)); continue ;;
+		B) browse_models / || continue ;;
+		D) downloads_menu; continue ;;
+		*) M_PATH=$(sed -n "${choice}p" "$list" | cut -f1) ;;
+		esac
+
+		model_meta "$M_PATH" || { msg "Could not read GGUF metadata from
+$M_PATH
+(not a GGUF file, or incomplete)." "Model"; continue; }
+		if [ -n "$MI_BCQ" ] && ! star_ok p36; then
+			msg "$(basename "$M_PATH") is a BCQ folder: only PreonStar runs that
+format$(p36_installed || echo ", and PreonStar is not installed")." "Model"
+			continue
+		fi
+
+		# A model on a separate drive must be mounted at boot for the service.
+		case $(readlink -f "$M_PATH") in
+		/srv/models/*|/models/*) ;;
+		*)
+			p=$(d --title "Model on a separate drive" --menu \
+"$(model_label "$M_PATH") is on $(place_of "$M_PATH"). llama-server starts at
+boot, so the file has to be there at boot too." 0 0 0 \
+				copy  "Copy it to /models on this drive (recommended)" \
+				mount "Keep it there and mount that drive at boot (read-only)") || continue
+			case $p in
+			copy)  copy_to_models "$M_PATH" || continue ;;
+			mount) mount_at_boot "$M_PATH" || continue ;;
+			esac ;;
+		esac
+
+		# Load mode default: O_DIRECT (no page-cache copy) is ideal on NVMe,
+		# but on a USB stick plain reads with readahead are much faster.
+		if on_usb "$M_PATH"; then M_LM=none; else M_LM=dio; fi
+
+		# llama.cpp, QuarkStar or PreonStar (star engines only for models they run)
+		step_engine || continue
+		if model_reads_ngrams "$M_PATH" && on_usb "$M_PATH" && [ "$(q36_model_kind)" != flash ]; then
+			msg "$NGRAM_USB_WARNING" "Slow drive"
+		fi
+
+		# Vision projector next to the model?
+		p=$(mmproj_for "$M_PATH")
+		M_MMPROJ=
+		star && [ "$(q36_model_kind)" = flash ] && p=
+		if [ -n "$p" ] && yesno "Found a vision projector (image input support):
+$(basename "$p")
+
+Enable image input? $( star && echo "$(engine_label) streams it from disk when an image arrives,
+so it costs almost no GPU memory (images need the matching projector)." || echo "This costs $(hmib "$(model_size_mib "$p")") of GPU memory.")" "Vision"; then
+			M_MMPROJ=$p
+		fi
+		return 0
+	done
+}
+
+# --- step 2: KV cache ---
+
+step_kv() {
+	local k v one choice
+	star && { step_kv_q36; return; }
+	one=$(kv_mib 1024 f16 f16 | cut -d' ' -f1)
+	choice=$(d --title "Step 2/7: KV cache precision" --cancel-label "Back" --default-item "$M_KV" --menu \
+"The KV cache grows with context and is usually the biggest memory
+cost after the weights. For this model at f16: ~$(hmib "$one") per 1K tokens.
+
+K (keys) is more sensitive to quantization than V (values).
+Quantized V requires flash attention (turned on automatically)." 0 0 0 \
+		"f16/f16"   "Full precision            (100%)" \
+		"q8_0/q8_0" "8-bit, recommended         (53%) - near-lossless" \
+		"q8_0/q5_1" "8-bit K, 5-bit V           (45%)" \
+		"q5_1/q5_1" "5-bit K and V              (38%) - rotated, close to 8-bit" \
+		"q8_0/q4_0" "8-bit K, 4-bit V           (41%) - good trade-off" \
+		"q4_0/q4_0" "4-bit K and V              (28%) - max saving, some quality loss") || return 1
+	M_KV=$choice
+	case ${M_KV#*/} in f16) ;; *) M_FA=on ;; esac
+	return 0
+}
+
+# --- step 3: context ---
+
+step_ctx() {
+	local budget model mm cmp avail ctx kv note fit tag choice max mark
+	budget=$(gpu_budget_mib)
+	if star; then
+		model=$(q36_weights_mib); mm=0; cmp=$(q36_compute_mib)
+	else
+		model=$(model_mem_mib "$M_PATH")
+		mm=0; [ -n "$M_MMPROJ" ] && mm=$(model_size_mib "$M_MMPROJ")
+		cmp=$(compute_mib)
+	fi
+	avail=$((budget - model - mm - cmp - 384))
+	max=${MI_CTX:-131072}
+	set --
+	for ctx in 2048 4096 8192 16384 32768 49152 65536 98304 131072 196608 262144; do
+		[ "$ctx" -gt "$max" ] && break
+		kv=$(kv_mib "$ctx" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
+		if [ "$kv" -le "$avail" ]; then mark="fits"; else mark="TOO BIG"; fi
+		set -- "$@" "$ctx" "$(printf 'KV %9s   %s' "$(hmib "$kv")" "$mark")"
+	done
+	note=$(kv_mib 1024 "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f2-)
+	# llama.cpp can size the context itself; the star engines need a number
+	star || set -- "$@" auto "Auto - let llama.cpp fit the largest context"
+
+	choice=$(d --title "Step 3/7: Context length" --cancel-label "Back" \
+		--default-item "$M_CTX" --menu \
+"Model: ${MI_NAME:-$(basename "$M_PATH")}  [$MI_ARCH]
+Trained context: ${MI_CTX:-?} tokens${note:+   ($note)}
+
+GPU memory  $(hmib "$budget")
+ - weights  $(hmib "$model")$( [ "$mm" -gt 0 ] && printf '\n - vision   %s' "$(hmib "$mm")")
+ - compute  ~$(hmib "$cmp") $( star && echo "($(engine_label) graph, rough)" || echo "(ubatch ${M_UB})")
+ - margin   384 MiB
+ = for KV   $(hmib "$avail")   (KV at ${M_KV})
+
+$( star && [ "$(q36_model_kind)" != inkling ] && echo "$(engine_label): \"Think Max\" requests need at least 98304 tokens." || echo "Context shared by all slots.") Estimates; the log shows real numbers." 0 0 0 \
+		"$@" \
+		custom "Enter a number") || return 1
+	case $choice in
+	custom)
+		ctx=$(d --inputbox "Context length in tokens (512-${max}):" 0 0 "$M_CTX") || return 1
+		is_uint "$ctx" && [ "$ctx" -ge 512 ] || { msg "Invalid number." "Context"; return 1; }
+		M_CTX=$ctx ;;
+	*) M_CTX=$choice ;;
+	esac
+	[ "$avail" -lt 0 ] && msg "Warning: the weights alone ($(hmib "$model")) plus compute buffers
+exceed the GPU memory budget ($(hmib "$budget")). Loading will likely fail.
+Use a smaller quantization of this model, or lower the GTT reserve." "Memory"
+	return 0
+}
+
+# --- step 4: memory-saving / throughput knobs ---
+
+step_perf() {
+	local v
+	star && { step_perf_q36; return; }
+	v=$(d --title "Step 4/7: Performance vs memory" --cancel-label "Back" --form \
+"Micro-batch (ubatch) sets the compute buffer size: 512 is the default;
+256 saves memory, 1024+ speeds up long prompt processing.
+Parallel slots serve several requests at once (context is shared).
+Load mode: dio = O_DIRECT (no page-cache copy, best on NVMe),
+none = plain read with readahead (best on USB sticks), mmap = memory-map.
+$(on_usb "$M_PATH" && echo "This model is on a USB drive: 'none' is recommended.")
+Flash attention: on/off/auto." 0 0 0 \
+		"Micro-batch (ubatch):"      1 1 "$M_UB" 1 30 6 5 \
+		"Parallel slots:"            2 1 "$M_NP" 2 30 3 2 \
+		"Load mode (dio/none/mmap):" 3 1 "$M_LM" 3 30 6 5 \
+		"Flash attention:"           4 1 "$M_FA" 4 30 5 4) || return 1
+	set -- $v
+	is_uint "$1" && [ "$1" -ge 32 ] || { msg "ubatch must be a number >= 32." "Invalid"; return 1; }
+	is_uint "$2" && [ "$2" -ge 1 ] && [ "$2" -le 16 ] || { msg "Slots must be 1-16." "Invalid"; return 1; }
+	case $3 in dio|none|mmap) ;; *) msg "Load mode: dio, none or mmap." "Invalid"; return 1 ;; esac
+	case $4 in on|off|auto) ;; *) msg "Flash attention: on, off or auto." "Invalid"; return 1 ;; esac
+	M_UB=$1 M_NP=$2 M_LM=$3 M_FA=$4
+	if [ "$M_FA" != on ] && [ "${M_KV#*/}" != f16 ]; then
+		M_FA=on; msg "Flash attention forced on: quantized V cache (${M_KV#*/}) needs it."
+	fi
+	return 0
+}
+
+# --- step 5: model behaviour ---
+
+step_behaviour() {
+	local r cp
+	# star engines: thinking is chosen per request by the client
+	star && { wz_skip; return; }
+	r=$(d --title "Step 5/7: Reasoning" --cancel-label "Back" --default-item "$M_REASON" --menu \
+"For thinking/reasoning models: whether the model thinks before answering.
+Off = faster, shorter answers. Ignored by models without reasoning." 0 0 0 \
+		auto "Model default" \
+		on   "Always think" \
+		off  "Never think") || return 1
+	M_REASON=$r
+
+	# Context checkpoints only matter for SWA / hybrid / recurrent models;
+	# they are kept in system RAM (32 per slot by default).
+	if [ -n "$MI_SWA" ] || [ -n "$MI_FAI" ] || [ -n "$MI_SSM" ] || echo "$MI_KVH" | grep -q ','; then
+		cp=$(d --title "Context checkpoints" --default-item "${M_CTXCP:-8}" --menu \
+"This model uses sliding-window or recurrent layers. llama-server keeps
+up to 32 state checkpoints per slot in system RAM so it can reuse
+prompts; on this board that RAM competes with the GPU pool.
+Fewer checkpoints = less RAM, more prompt re-processing." 0 0 0 \
+			32 "Default" 8 "Moderate" 4 "Low" 2 "Minimal" 0 "None") || return 1
+		M_CTXCP=$cp
+	else
+		M_CTXCP=
+	fi
+	return 0
+}
+
+# --- step 6: server ---
+
+step_server() {
+	local v
+	star && { step_server_q36; return; }
+	[ -z "$M_ALIAS" ] && M_ALIAS=$(basename "$M_PATH" .gguf | sed 's/-00001-of-.*//')
+	v=$(d --title "Step 7/7: Server" --cancel-label "Back" --form \
+"Alias is the model name clients see in /v1/models.
+API key: leave empty for no authentication.
+Temperature: leave empty to use the model's own defaults.
+Extra args are appended verbatim (advanced)." 0 0 0 \
+		"Port:"        1 1 "$M_PORT"   1 16 6 5 \
+		"Alias:"       2 1 "$M_ALIAS"  2 16 40 128 \
+		"API key:"     3 1 "$M_APIKEY" 3 16 40 256 \
+		"Temperature:" 4 1 "$M_TEMP"   4 16 6 6 \
+		"Extra args:"  5 1 "$M_EXTRA"  5 16 40 512) || return 1
+	M_PORT=$(echo "$v" | sed -n 1p); M_ALIAS=$(echo "$v" | sed -n 2p)
+	M_APIKEY=$(echo "$v" | sed -n 3p); M_TEMP=$(echo "$v" | sed -n 4p)
+	M_EXTRA=$(echo "$v" | sed -n 5p)
+	# values end up single-quoted in the state file
+	M_APIKEY=$(printf %s "$M_APIKEY" | tr -d "'\"\\\\")
+	M_EXTRA=$(printf %s "$M_EXTRA" | tr -d "'")
+	is_uint "$M_PORT" && [ "$M_PORT" -ge 1 ] && [ "$M_PORT" -le 65535 ] || { msg "Invalid port." "Invalid"; return 1; }
+	case $M_ALIAS in *[!A-Za-z0-9._:-]*) msg "Alias: letters, digits, . _ : - only." "Invalid"; return 1 ;; esac
+
+	v=$(d --title "Web chat UI" --cancel-label "Back" --default-item "$M_WEBUI" --menu \
+"llama-server can serve a chat page at http://$(hostname):$M_PORT/
+(the OpenAI API works either way).
+
+Memory cost: about 3 MB of system RAM, and only while a browser is
+loading the page (the page is built into the program file). It uses
+no GPU memory; chats run in your browser." 0 0 0 \
+		off "Disabled - API only" \
+		on  "Enabled - chat in a browser") || return 1
+	M_WEBUI=$v
+	return 0
+}
+
+llama_args() {
+	local a
+	# -lzm on: tensors a model marks as lazy (Qwen4's 11 GB n-gram table)
+	# are read from disk on demand; the default (auto) would load them into
+	# memory on this board. No effect on other models.
+	a="-ngl 999 -fa $M_FA -np $M_NP -ub $M_UB -lm $M_LM -lzm on --cache-ram 0"
+	a="$a -ctk ${M_KV%/*} -ctv ${M_KV#*/} --jinja"
+	[ "$M_WEBUI" = on ] || a="$a --no-webui"
+	[ -n "$M_ALIAS" ]  && a="$a -a $M_ALIAS"
+	[ -n "$M_MMPROJ" ] && a="$a --mmproj $M_MMPROJ"
+	[ "$M_REASON" != auto ] && a="$a -rea $M_REASON"
+	[ -n "$M_CTXCP" ]  && a="$a -ctxcp $M_CTXCP"
+	[ -n "$M_TEMP" ]   && a="$a --temp $M_TEMP"
+	a="$a$(adv_args)"
+	[ -n "$M_EXTRA" ]  && a="$a $M_EXTRA"
+	echo "$a"
+}
+
+write_llama_conf() {
+	local ctx bp lt
+	[ "$M_CTX" = auto ] && ctx= || ctx=$M_CTX
+	star && [ -z "$ctx" ] && ctx=32768
+	bp=$(conf_get "$LLAMA_CONF" LLAMA_BOOT_PROGRESS); : "${bp:=yes}"
+	lt=$(conf_get "$LLAMA_CONF" LLAMA_LOAD_TIMEOUT); : "${lt:=900}"
+	backup "$LLAMA_CONF"
+	cat > "$LLAMA_CONF" <<EOF
+# Written by moraine-setup $(date '+%Y-%m-%d %H:%M'). Re-run moraine-setup to change.
+LLAMA_ENGINE="${M_ENGINE:-llama}"
+LLAMA_MODEL="$M_PATH"
+LLAMA_HOST="0.0.0.0"
+LLAMA_PORT="$M_PORT"
+LLAMA_CTX="$ctx"
+LLAMA_ARGS="$(engine_args)"
+LLAMA_API_KEY="$M_APIKEY"
+LLAMA_BOOT_PROGRESS="$bp"
+LLAMA_LOAD_TIMEOUT="$lt"
+LLAMA_LOG_MAX_KB="10240"
+$(conf_extra)
+EOF
+	chmod 600 "$LLAMA_CONF"
+	sync_esp_conf
+}
+
+# Lines for the service config that depend on the model:
+#   LLAMA_MODEL_MIB     what the weights take in GPU memory, for the start
+#                       check (the file size is wrong for Qwen4's n-gram
+#                       shard and BCQ folders)
+#   LLAMA_READAHEAD_KB  small readahead for models read from disk per token
+conf_extra() {
+	local mib
+	mib=$(model_mem_mib "$M_PATH" "$Q_MTP")
+	star && mib=$(q36_weights_mib)
+	[ -n "$M_MMPROJ" ] && ! star && [ "$A_mmcpu" != on ] && mib=$((mib + $(model_size_mib "$M_MMPROJ")))
+	echo "LLAMA_MODEL_MIB=\"$mib\""
+	model_reads_ngrams "$M_PATH" && echo 'LLAMA_READAHEAD_KB="128"'
+	return 0
+}
+
+# If the boot partition carries an override, keep it in sync so the next
+# boot doesn't silently revert to it (moraine-espimport applies it at boot).
+sync_esp_conf() {
+	local mnt=/boot/efi mounted=
+	grep -qs " $mnt " /proc/mounts || { mount "$mnt" 2>/dev/null && mounted=1; } || return 0
+	[ -f "$mnt/moraine/llama-server.conf" ] && cp "$LLAMA_CONF" "$mnt/moraine/llama-server.conf"
+	[ -n "$mounted" ] && umount "$mnt"
+	return 0
+}
+
+# ===================================================== QuarkStar / PreonStar
+# Two small native engines for a few model families, next to llama.cpp:
+#   QuarkStar (q36-server): Qwen3.6-35B-A3B (MoE), Qwen3.8-27B (dense),
+#     Qwen3.8 Flash Next (SSD streaming), Qwen4-35B-A3B, Inkling 2 Mini.
+#   PreonStar (p36-server): a QuarkStar fork with the same flags, tuned for
+#     Qwen3.6-35B-A3B finetunes (Sage, Axion), Qwen3.8-27B (Swift),
+#     Qwen4-35B-A3B (GGUF and its own BCQ folder format) and Inkling 2 Mini.
+# A profile picks its engine in M_ENGINE (llama|q36|p36); the service
+# (llama-server) starts the right one. Q_* hold the settings both "star"
+# engines share.
+
+Q36_SERVER=/usr/bin/q36-server
+Q36_SHARE=/usr/share/quarkstar
+Q36_KVDIR=/var/lib/llama/q36-kv
+P36_SERVER=/usr/bin/p36-server
+P36_SHARE=/usr/share/preonstar
+P36_KVDIR=/var/lib/llama/p36-kv
+
+q36_installed() { [ -x "$Q36_SERVER" ]; }
+p36_installed() { [ -x "$P36_SERVER" ]; }
+engine_installed() {   # engine
+	case $1 in q36) q36_installed ;; p36) p36_installed ;; *) return 0 ;; esac
+}
+# Is the (current) engine one of the two star engines?
+star() { case ${1:-$M_ENGINE} in q36|p36) return 0 ;; esac; return 1; }
+star_share() { [ "${1:-$M_ENGINE}" = p36 ] && echo "$P36_SHARE" || echo "$Q36_SHARE"; }
+star_kvdir() { [ "${1:-$M_ENGINE}" = p36 ] && echo "$P36_KVDIR" || echo "$Q36_KVDIR"; }
+
+# What the star engines see in the loaded metadata (model_meta): moe,
+# dense, flash (Qwen3.8 Flash Next, arch qwen4exp), qwen4 (Qwen4-35B-A3B,
+# the same arch, smaller), inkling (Inkling 2 Mini, inkling2_loop or the
+# unrolled inkling2 layout) or nothing. The
+# engines check more at load time (tensor types); the projects' release
+# GGUFs are the ones known to work.
+q36_model_kind() {
+	case $MI_ARCH in
+		qwen35moe) [ "${MI_EXPERTS:-0}" = 256 ] && case $MI_LAYERS in 40|41) echo moe ;; esac ;;
+		qwen35)    [ "${MI_EMBD:-0}" = 5120 ] && case $MI_LAYERS in 64|65) echo dense ;; esac ;;
+		qwen4exp)
+			if [ "${MI_EMBD:-0}" = 2560 ] && [ "$MI_LAYERS" = 48 ]; then echo flash
+			elif [ "${MI_EMBD:-0}" = 2048 ] && [ "$MI_LAYERS" = 40 ]; then echo qwen4; fi ;;
+		inkling2_loop|inkling2) [ "${MI_EMBD:-0}" = 2304 ] && echo inkling ;;
+	esac
+	return 0
+}
+# Does ENGINE run a model of KIND? (PreonStar has no Flash Next path;
+# BCQ folders are PreonStar's own format.)
+engine_runs() {   # engine kind
+	[ -n "$MI_BCQ" ] && [ "$1" != p36 ] && return 1
+	[ "$1" = q36 ] && model_pruned && return 1
+	# QuarkStar reads only the looped Inkling layout (inkling2_loop)
+	[ "$1:$2" = q36:inkling ] && [ "$MI_ARCH" != inkling2_loop ] && return 1
+	case $1:$2 in
+		q36:moe|q36:dense|q36:flash|q36:qwen4|q36:inkling) return 0 ;;
+		p36:moe|p36:dense|p36:qwen4|p36:inkling) return 0 ;;
+	esac
+	return 1
+}
+star_ok() {   # [engine]
+	local e=${1:-$M_ENGINE}
+	engine_installed "$e" && engine_runs "$e" "$(q36_model_kind)"
+}
+q36_ok() { star_ok q36; }
+
+# Files written by moraine-prune-vocab carry moraine.vocab_prune.*. The
+# star engines size their buffers from the vocabulary; QuarkStar has the
+# full Qwen/Inkling size built in and rejects them.
+model_pruned() { [ -f "$M_PATH" ] && "$GGUF_INFO" "$M_PATH" 2>/dev/null | grep -q '^moraine\.vocab_prune\.policy'; }
+
+# The star engines hard-code the Qwen hybrid layout (every 4th layer has
+# attention); some GGUFs don't carry the key, which the KV estimate needs.
+q36_meta_fixup() {
+	case $(q36_model_kind) in moe|dense|flash|qwen4) [ -z "$MI_FAI" ] && MI_FAI=4 ;; esac
+	return 0
+}
+
+# The star engines' KV types and sensible pairs (default q8_0 K / q4_0 V).
+q36_kv_valid() { case $1 in q8_0/q4_0|q8_0/q8_0|f16/f16|q4_0/q4_0|f16/q8_0) return 0 ;; esac; return 1; }
+
+# Switch the current settings to an engine, fixing values the other ones
+# would reject.
+engine_set() {   # llama|q36|p36
+	local b k
+	M_ENGINE=$1
+	k=$(q36_model_kind)
+	# A star engine that can't run this model (PreonStar: Flash Next;
+	# QuarkStar: BCQ folders, pruned files): the other one, else llama.cpp
+	if star && ! engine_runs "$M_ENGINE" "$k"; then
+		if [ "$M_ENGINE" = p36 ] && q36_installed && engine_runs q36 "$k"; then M_ENGINE=q36
+		elif [ "$M_ENGINE" = q36 ] && p36_installed && engine_runs p36 "$k"; then M_ENGINE=p36
+		else M_ENGINE=llama; fi
+	fi
+	if star; then
+		q36_kv_valid "$M_KV" || M_KV=q8_0/q4_0
+		q36_meta_fixup
+		case $k in
+		flash)
+			# Flash Next on one board: SSD streaming is the only way it runs
+			# (22 GB of transformer weights + 28.8 GB of n-grams), one token
+			# of prefill at a time, no MTP / vision / expert cache.
+			is_uint "$M_CTX" || M_CTX=4096
+			Q_SSD=on Q_MTP=off Q_SSDCACHE= Q_PREFILL= Q_SESS=1 Q_WARM=off Q_KVDISK= M_MMPROJ= ;;
+		moe)
+			is_uint "$M_CTX" || M_CTX=32768
+			# Qwen3.6 Q4 (19 GiB) and friends don't fit resident: stream.
+			b=$(gpu_budget_mib)
+			[ "$b" -gt 0 ] && [ "$(model_size_mib "$M_PATH")" -gt $((b - 1536)) ] && Q_SSD=on ;;
+		inkling)
+			# Inkling 2 Mini: resident only; its speculative head is a
+			# separate DSpark file, not wired into Moraine (yet).
+			is_uint "$M_CTX" || M_CTX=32768
+			Q_SSD=off Q_SSDCACHE= Q_MTP=off ;;
+		qwen4)
+			# Qwen4-35B-A3B: resident (the n-gram table is read from disk
+			# either way). MTP needs a draft head: BCQ's mtp.safetensors,
+			# unsloth's GGUF (QuarkStar) or an mtp-*.gguf (PreonStar).
+			is_uint "$M_CTX" || M_CTX=32768
+			[ "$M_ENGINE" = q36 ] || { Q_SSD=off Q_SSDCACHE=; }
+			qwen4_mtp_ok || Q_MTP=off ;;
+		*)	is_uint "$M_CTX" || M_CTX=32768 ;;
+		esac
+	else
+		case $M_KV in f16/f16|q8_0/q8_0|q8_0/q5_1|q8_0/q4_0|q4_0/q4_0|q5_1/q5_1) ;; *) M_KV=q8_0/q8_0 ;; esac
+	fi
+}
+
+# Can the current engine run Qwen4's draft head for this model?
+qwen4_mtp_ok() {
+	if [ -n "$MI_BCQ" ]; then [ -f "$M_PATH/mtp.safetensors" ]
+	elif [ "$M_ENGINE" = p36 ]; then [ -n "$(mtp_for "$M_PATH")" ]
+	else return 0; fi
+}
+
+engine_label() {
+	case ${1:-$M_ENGINE} in q36) echo QuarkStar ;; p36) echo PreonStar ;; *) echo llama.cpp ;; esac
+}
+
+# Weights a star engine keeps in GPU memory. The Qwen3.6 release GGUF
+# embeds a ~318 MiB MTP head that stays on disk unless --mtp is on. With
+# SSD streaming only the non-expert weights plus an expert cache are
+# resident.
+q36_weights_mib() {
+	local m
+	case $(q36_model_kind) in
+	# streams everything through a small GPU slab (project: ~145 MiB peak)
+	flash) echo 256; return ;;
+	esac
+	m=$(model_mem_mib "$M_PATH" "$Q_MTP")
+	[ "$(q36_model_kind)" = moe ] && [ "$MI_LAYERS" = 41 ] && [ "$Q_MTP" != on ] && m=$((m - 318))
+	# PreonStar + Qwen4 GGUF: the draft head is a separate file
+	[ "$(q36_model_kind)" = qwen4 ] && [ "$Q_MTP" = on ] && [ "$M_ENGINE" = p36 ] && [ -z "$MI_BCQ" ] &&
+		[ -n "$(mtp_for "$M_PATH")" ] && m=$((m + $(model_size_mib "$(mtp_for "$M_PATH")")))
+	# SSD streaming: non-expert weights + an automatically sized expert
+	# cache; a third of the file is a rough stand-in
+	[ "$Q_SSD" = on ] && m=$((m / 3))
+	echo "$m"
+}
+
+# Is a star engine going to read the model from a USB drive while it
+# generates?
+q36_streams_from_usb() { star && [ "$Q_SSD" = on ] && on_usb "$M_PATH"; }
+NGRAM_USB_WARNING="This model is on a USB drive and reads its n-gram table (about
+11 GB, kept on disk) a few rows for every token it generates. USB sticks
+are slow at small random reads: expect generation to be much slower than
+from an NVMe/SATA SSD. Copy it to a fast drive for usable speed."
+Q36_USB_WARNING="This profile streams model data from a USB drive while it generates.
+The engine reads small scattered pieces on demand (MoE experts, and
+for Flash Next the transformer weights and n-gram rows), and USB
+sticks are slow at exactly that: expect a small fraction of the
+speed the projects measured on an NVMe SSD (Flash Next: ~2.4 tok/s
+there). Put the model on an NVMe/SATA SSD for usable speed."
+
+# Graph scratch and activations: rough, from the engines' own startup
+# logs and docs. The log line "context buffers ... MiB" has the real
+# number. Inkling: ~0.35 GiB of fixed runtime buffers (PreonStar docs);
+# its sliding-window cache is part of the KV estimate.
+q36_compute_mib() {
+	local c
+	case $(q36_model_kind) in dense) c=896 ;; flash) c=384 ;; inkling) c=384 ;; qwen4) c=768 ;; *) c=640 ;; esac
+	[ "${Q_SESS:-1}" -gt 1 ] && c=$((c + (Q_SESS - 1) * 96))
+	[ -n "$Q_PREFILL" ] && [ "$Q_PREFILL" -gt 1024 ] && c=$((c + (Q_PREFILL - 1024) / 4))
+	echo "$c"
+}
+
+q36_args() {
+	local a
+	a="-ctk ${M_KV%/*} -ctv ${M_KV#*/}"
+	if [ "$Q_MTP" = on ] && [ "$(q36_model_kind)" = qwen4 ]; then
+		# Qwen4's draft head, per engine and format (the projects' settings)
+		if [ -n "$MI_BCQ" ]; then a="$a --mtp-draft 5 --mtp-margin 1.0"
+		elif [ "$M_ENGINE" = p36 ]; then a="$a --mtp $(mtp_for "$M_PATH") --mtp-draft 2"
+		else a="$a --mtp --mtp-draft 2"; fi
+	elif [ "$Q_MTP" = on ]; then
+		a="$a --mtp"
+	fi
+	if [ "$Q_SSD" = on ]; then
+		a="$a --ssd-streaming"
+		[ -n "$Q_SSDCACHE" ] && a="$a --ssd-streaming-cache-experts $Q_SSDCACHE"
+	fi
+	[ -n "$Q_PREFILL" ] && a="$a --prefill-chunk $Q_PREFILL"
+	[ "${Q_SESS:-1}" -gt 1 ] && a="$a --batched-session $Q_SESS"
+	[ "$Q_WARM" = on ] && a="$a --warm-weights"
+	[ -n "$Q_KVDISK" ] && a="$a --kv-disk-dir $(star_kvdir) --kv-disk-space-mb $Q_KVDISK"
+	[ -n "$M_MMPROJ" ] && a="$a --vision $M_MMPROJ"
+	[ -n "$M_EXTRA" ] && a="$a $M_EXTRA"
+	echo "$a"
+}
+
+engine_args() { if star; then q36_args; else llama_args; fi; }
+engine_bin() {
+	case $M_ENGINE in q36) echo q36-server ;; p36) echo p36-server ;; *) echo llama-server ;; esac
+}
+
+# Wizard steps that only exist for one engine follow the direction the
+# user is moving in, so "Back" walks past them instead of bouncing.
+WZ_DIR=fwd
+wz_skip() { [ "$WZ_DIR" = fwd ]; }
+
+# --- wizard: engine choice (after the model) ---
+step_engine() {
+	local k v def name
+	k=$(q36_model_kind)
+	set --
+	star_ok q36 && set -- "$@" q36 "QuarkStar  - this model family only, fast"
+	star_ok p36 && set -- "$@" p36 "PreonStar  - QuarkStar fork, BC-250 tuned"
+	if [ $# -eq 0 ]; then engine_set llama; return 0; fi
+	if [ "$k" = flash ]; then
+		v=$(d --title "Inference engine" --default-item q36 --menu \
+"Qwen3.8 Flash Next is about 50 GB (22 GB of transformer weights plus
+28.8 GB of n-gram tables): far more than this board's memory.
+
+QuarkStar runs it with SSD streaming, reading weights and n-grams from
+disk for every token. The project measured ~2.4 tokens/s on one BC-250
+with a fast NVMe SSD (it recommends two boards). From a USB stick it is
+much slower. llama.cpp knows the architecture but would have to page
+the whole model through memory: not usable on one board." 0 0 0 \
+			q36   "QuarkStar  - SSD streaming, the only practical option" \
+			llama "llama.cpp  - for experiments only") || return 1
+		engine_set "$v"
+		return 0
+	fi
+	def=${M_ENGINE:-llama}
+	if [ "$k" = qwen4 ]; then
+		if [ -n "$MI_BCQ" ]; then engine_set p36; return 0; fi
+		star_ok p36 && [ "$def" = llama ] && def=p36
+		v=$(d --title "Inference engine" --default-item "$def" --menu \
+"Qwen4-35B-A3B (a 35B mixture-of-experts model, 3B active) runs on all
+three engines. Its second GGUF part is an 11 GB n-gram table that every
+engine reads from disk, a few rows per token.
+
+PreonStar is the fastest here: ~1,200 tokens/s prefill and ~95 tokens/s
+generation, ~140 with speculative decoding (its BCQ format; APEX GGUFs
+run too, with mtp-*.gguf as the draft head). QuarkStar runs unsloth's
+UD-IQ2_XXS with its built-in draft head. llama.cpp runs any Qwen4 GGUF
+(b12969 and later).
+
+Star engines: no built-in web chat; API keys on PreonStar only (any
+engine in swap mode). Alpha software." 0 0 0 \
+			"$@" llama "llama.cpp  - runs any GGUF, all the usual options") || return 1
+		engine_set "$v"
+		return 0
+	fi
+	if [ "$k" = inkling ]; then
+		star_ok p36 && [ "$def" = llama ] && def=p36
+		v=$(d --title "Inference engine" --default-item "$def" --menu \
+"Inkling 2 Mini (a 26B mixture-of-experts model, ~3.4B active) runs on
+all three engines here.
+
+PreonStar has dedicated Inkling kernels for this board: its project
+measured ~84 tokens/s generation and ~750 tokens/s prefill on one
+BC-250 (APEX-I quants), against ~47 tokens/s for llama.cpp. QuarkStar
+added Inkling support in November 2026 (UD-IQ3_XXS).
+
+llama.cpp runs any Inkling GGUF; since December 2026 its Vulkan backend
+handles Inkling's relative-position bias natively (no extra memory).
+
+Star engines: no built-in web chat, API keys on PreonStar only; the
+projects' release GGUFs are the ones known to load. Alpha software." 0 0 0 \
+			"$@" llama "llama.cpp  - runs any GGUF, all the usual options") || return 1
+		engine_set "$v"
+		return 0
+	fi
+	[ "$k" = moe ] && name="Qwen3.6-35B-A3B" || name="Qwen3.8-27B"
+	v=$(d --title "Inference engine" --default-item "$def" --menu \
+"This model ($name) can also run on QuarkStar or PreonStar, small engines
+built for this model family and tuned on the BC-250. They are usually
+much faster here (QuarkStar reports ~90 tokens/s generation for the 35B
+MoE at 2K context on a 40 CU board, PreonStar ~118 tokens/s for its
+Sage finetune) and have speculative decoding (MTP) built in.
+
+Trade-offs: only the projects' release GGUFs are guaranteed to load
+(other quants of the same model may be rejected), API keys only on
+PreonStar, no built-in web chat. Alpha software: if it misbehaves, switch back." 0 0 0 \
+		llama "llama.cpp  - runs any GGUF, all the usual options" \
+		"$@") || return 1
+	engine_set "$v"
+	return 0
+}
+
+# --- wizard: star-engine KV cache ---
+step_kv_q36() {
+	local one choice note
+	one=$(kv_mib 1024 f16 f16 | cut -d' ' -f1)
+	if [ "$(q36_model_kind)" = inkling ]; then
+		# growth per 1K tokens: the full-attention layers only
+		one=$(( ($(kv_mib 65536 f16 f16 | cut -d' ' -f1) - $(kv_mib 32768 f16 f16 | cut -d' ' -f1)) / 32 ))
+		note="Only 8 of Inkling's 48 (looped) layers keep a full-length KV cache;
+the other 40 use a 1024-token sliding window. ~$(hmib "$one") per 1K tokens
+at f16, plus the fixed window cache."
+	else
+		note="Only every 4th layer of this model keeps a KV cache, so it stays small:
+~$(hmib "$one") per 1K tokens at f16."
+	fi
+	choice=$(d --title "Step 2/7: KV cache precision ($(engine_label))" --cancel-label "Back" \
+		--default-item "$M_KV" --menu \
+"$note $(engine_label)'s own default is 8-bit keys and 4-bit values." 0 0 0 \
+		"q8_0/q4_0" "8-bit K, 4-bit V  - engine default, recommended" \
+		"q8_0/q8_0" "8-bit K and V     - better for coding" \
+		"f16/q8_0"  "16-bit K, 8-bit V" \
+		"f16/f16"   "Full precision" \
+		"q4_0/q4_0" "4-bit K and V     - smallest") || return 1
+	M_KV=$choice
+	return 0
+}
+
+# --- wizard: star-engine speed / memory options ---
+step_perf_q36() {
+	local v k e
+	k=$(q36_model_kind) e=$(engine_label)
+	if [ "$k" = flash ]; then
+		engine_set q36
+		d --title "Step 4/7: QuarkStar options (Flash Next)" --yes-label "Next" --no-label "Back" --yesno \
+"Flash Next runs with fixed settings on one board:
+  - SSD streaming: on (required)
+  - speculative decoding (MTP): not available for this model
+  - image input: not available
+  - prefill: one token at a time (long prompts take a while)
+  - a context of 4096 tokens is what the project uses
+$(q36_streams_from_usb && printf '\n%s' "$Q36_USB_WARNING")" 0 0 || return 1
+		return 0
+	fi
+	if [ "$k" = inkling ]; then
+		v=$(d --title "Step 4/7: $e options (Inkling 2 Mini)" --cancel-label "Back" --separate-output --checklist \
+"Space toggles, Enter continues. Inkling runs resident (no SSD
+streaming); its speculative head is a separate file that Moraine does
+not set up yet." 14 76 1 \
+			warm "Warm weights at start: slower start, no first-use stalls" "$Q_WARM") || return 1
+		Q_MTP=off Q_SSD=off Q_SSDCACHE= Q_WARM=off
+		for k in $v; do [ "$k" = warm ] && Q_WARM=on; done
+	elif [ "$k" = qwen4 ]; then
+		set -- warm "Warm weights at start: slower start, no first-use stalls" "$Q_WARM"
+		qwen4_mtp_ok && set -- mtp "Speculative decoding (MTP head): faster replies" "$Q_MTP" "$@"
+		[ "$M_ENGINE" = q36 ] && set -- "$@" ssd "SSD streaming: keep MoE experts on disk (Q4 and up)" "$Q_SSD"
+		v=$(d --title "Step 4/7: $e options (Qwen4-35B-A3B)" --cancel-label "Back" --separate-output --checklist \
+"Space toggles, Enter continues.$(qwen4_mtp_ok || printf '\nNo draft head found for MTP (PreonStar with a GGUF needs an\nmtp-*.gguf next to the model; see Downloads).')" 16 76 3 "$@") || return 1
+		Q_MTP=off Q_SSD=off Q_WARM=off
+		for k in $v; do
+			case $k in mtp) Q_MTP=on ;; ssd) Q_SSD=on ;; warm) Q_WARM=on ;; esac
+		done
+	else
+		v=$(d --title "Step 4/7: $e options" --cancel-label "Back" --separate-output --checklist \
+"Space toggles, Enter continues." 16 76 4 \
+			mtp  "Speculative decoding (MTP head): faster replies" "$Q_MTP" \
+			ssd  "SSD streaming: keep MoE experts on disk (big models)" "$Q_SSD" \
+			warm "Warm weights at start: slower start, no first-use stalls" "$Q_WARM") || return 1
+		Q_MTP=off Q_SSD=off Q_WARM=off
+		for k in $v; do
+			case $k in mtp) Q_MTP=on ;; ssd) Q_SSD=on ;; warm) Q_WARM=on ;; esac
+		done
+		if [ "$Q_SSD" = on ] && [ "$(q36_model_kind)" != moe ]; then
+			Q_SSD=off
+			msg "SSD streaming only applies to the MoE model (Qwen3.6-35B-A3B):
+dense weights must fit in memory. Turned off." "$e"
+		fi
+		q36_streams_from_usb && msg "$Q36_USB_WARNING" "Slow drive"
+	fi
+	v=$(d --title "Step 4/7: $e options" --cancel-label "Back" --form \
+"Empty = $e default.
+Prefill chunk: prompt tokens per GPU pass (default 1024 when resident).
+Sessions: >1 keeps several conversations resident and batches them;
+  every session needs its own KV cache.
+Expert cache (SSD streaming only): experts kept in memory, as a count
+  or a size like 4GB; empty = sized automatically." 0 0 0 \
+		"Prefill chunk:"        1 1 "$Q_PREFILL"  1 26 6 5 \
+		"Sessions (1-8):"       2 1 "${Q_SESS:-1}" 2 26 3 1 \
+		"Expert cache (SSD):"   3 1 "$Q_SSDCACHE" 3 26 8 8) || return 1
+	set -- "$(echo "$v" | sed -n 1p | tr -d ' ')" "$(echo "$v" | sed -n 2p | tr -d ' ')" "$(echo "$v" | sed -n 3p | tr -d ' ')"
+	if [ -n "$1" ]; then is_uint "$1" && [ "$1" -ge 64 ] || { msg "Prefill chunk: a number of at least 64 (or empty)." "Invalid"; return 1; }; fi
+	is_uint "${2:-1}" && [ "${2:-1}" -ge 1 ] && [ "${2:-1}" -le 8 ] || { msg "Sessions: 1-8." "Invalid"; return 1; }
+	case $3 in ''|[0-9]|[0-9]*[0-9]|[0-9]*GB) ;; *) msg "Expert cache: a count, or a size like 4GB." "Invalid"; return 1 ;; esac
+	case $3 in *[!0-9GB]*|*G*G*|*B*B*) msg "Expert cache: a count, or a size like 4GB." "Invalid"; return 1 ;; esac
+	Q_PREFILL=$1 Q_SESS=${2:-1} Q_SSDCACHE=$3
+	[ "$Q_SSD" = on ] || Q_SSDCACHE=
+	return 0
+}
+
+# --- wizard: star-engine server ---
+step_server_q36() {
+	local v e
+	e=$(engine_label)
+	[ -z "$M_ALIAS" ] && M_ALIAS=$(model_label "$M_PATH")
+	if [ "$M_ENGINE" = p36 ]; then
+		# PreonStar takes API keys (--api-key-file) since December 2026
+		v=$(d --title "Step 7/7: Server ($e)" --cancel-label "Back" --form \
+"$e serves the OpenAI API (/v1/chat/completions, /v1/completions,
+/v1/responses) and the Anthropic API (/v1/messages). The model name is
+fixed by the engine (see /v1/models). With an API key, clients must send
+it (Authorization: Bearer KEY); empty = anyone on your network can use
+it. Sampling defaults come from the model; clients set their own. Extra
+args are appended verbatim ($(engine_bin) --help)." 0 0 0 \
+			"Port:"       1 1 "$M_PORT"   1 14 6 5 \
+			"API key:"    2 1 "$M_APIKEY" 2 14 46 128 \
+			"Extra args:" 3 1 "$M_EXTRA"  3 14 46 512) || return 1
+		M_PORT=$(echo "$v" | sed -n 1p); M_APIKEY=$(echo "$v" | sed -n 2p | tr -d "'\" $;|&<>")
+		M_EXTRA=$(echo "$v" | sed -n 3p | tr -d "'")
+	else
+		v=$(d --title "Step 7/7: Server ($e)" --cancel-label "Back" --form \
+"$e serves the OpenAI API (/v1/chat/completions, /v1/completions,
+/v1/responses) and the Anthropic API (/v1/messages). The model name is
+fixed by the engine (see /v1/models). There are no API keys: anyone on
+your network can use it (swap mode adds them). Sampling defaults come
+from the model; clients set their own. Extra args are appended verbatim
+($(engine_bin) --help)." 0 0 0 \
+			"Port:"       1 1 "$M_PORT"  1 14 6 5 \
+			"Extra args:" 2 1 "$M_EXTRA" 2 14 46 512) || return 1
+		M_PORT=$(echo "$v" | sed -n 1p); M_EXTRA=$(echo "$v" | sed -n 2p | tr -d "'")
+		M_APIKEY=
+	fi
+	is_uint "$M_PORT" && [ "$M_PORT" -ge 1 ] && [ "$M_PORT" -le 65535 ] || { msg "Invalid port." "Invalid"; return 1; }
+	M_WEBUI=off
+	# Flash Next restores checkpoints by replaying tokens: no disk KV cache
+	[ "$(q36_model_kind)" = flash ] && { Q_KVDISK=; return 0; }
+	v=$(d --title "Disk KV cache ($e)" --default-item "${Q_KVDISK:-off}" --menu \
+"$e can save conversation state to disk and restore it when a client
+resends a long prompt (coding agents do this all the time), so the
+prompt isn't processed again. Stored in $(star_kvdir) on the system
+drive: on a USB stick that means extra writes." 0 0 0 \
+		off  "Off" \
+		2048 "On, up to 2 GiB" \
+		4096 "On, up to 4 GiB" \
+		8192 "On, up to 8 GiB") || return 1
+	[ "$v" = off ] && Q_KVDISK= || Q_KVDISK=$v
+	return 0
+}
+
+# --- benchmark with q36-bench / p36-bench (from the state's model and KV) ---
+q36_bench() {   # prints a short report
+	local bin share
+	bin=q36-bench share=$(star_share)
+	[ "$M_ENGINE" = p36 ] && bin=p36-bench
+	echo "$(engine_label) $bin: $(model_label "$M_PATH")  KV $M_KV"
+	if [ "$Q_SSD" = on ]; then
+		# streaming (and Flash Next's one-token prefill) is slow: keep it short
+		echo "(SSD streaming: a short run, 256 tokens of context, 16 generated)"
+		( cd "$share" && P36_SHADER_DIR=$share $bin --vulkan -m "$M_PATH" --prompt-file "$share/bench-prompt.txt" --ssd-streaming \
+			-ctk "${M_KV%/*}" -ctv "${M_KV#*/}" --ctx-start 256 --ctx-max 256 --gen-tokens 16 2>&1 ) |
+			tail -n 30
+		return
+	fi
+	echo "Prefill / decode at 2048 and 4096 tokens of context, 128 generated tokens each."
+	echo
+	( cd "$share" && P36_SHADER_DIR=$share $bin --vulkan -m "$M_PATH" --prompt-file "$share/bench-prompt.txt" \
+		-ctk "${M_KV%/*}" -ctv "${M_KV#*/}" --ctx-start 2048 --ctx-max 4096 --gen-tokens 128 2>&1 ) |
+		tail -n 30
+}
+
+llama_wizard() {   # [profile [new]]  edit a profile, or start a new one
+	local step=1 model kv tot budget ctxs pname=$1 name kvwhere
+	if [ -n "$pname" ]; then state_load "$(profile_file "$pname")"
+	elif [ "$2" = new ]; then state_load; P_NAME= M_ALIAS=   # alias follows the new model
+	else state_load; fi
+	if [ -n "$M_PATH" ] && model_exists "$M_PATH"; then
+		model_meta "$M_PATH"
+		# a profile saved for a star engine that has gone (or can't run
+		# this model): fall back
+		star && ! star_ok && engine_set llama
+		star && q36_meta_fixup
+	fi
+	# step_N && forward || back; WZ_DIR lets engine-specific steps skip
+	# themselves in the direction of travel.
+	wz() { if "$1"; then WZ_DIR=fwd; step=$2; else WZ_DIR=back; step=$3; fi; }
+	WZ_DIR=fwd
+	while :; do
+		case $step in
+		1) step_model || return 0; WZ_DIR=fwd; step=2 ;;
+		2) wz step_kv        3 1 ;;
+		3) wz step_ctx       4 2 ;;
+		4) wz step_perf      5 3 ;;
+		5) wz step_behaviour 6 4 ;;
+		6) wz step_advanced  7 5 ;;
+		7) wz step_server    8 6 ;;
+		8)
+			budget=$(gpu_budget_mib)
+			kvwhere=
+			if star; then
+				model=$(q36_weights_mib); cmp=$(q36_compute_mib)
+			else
+				model=$(model_mem_mib "$M_PATH"); cmp=$(compute_mib)
+				[ -n "$M_MMPROJ" ] && [ "$A_mmcpu" != on ] && model=$((model + $(model_size_mib "$M_MMPROJ")))
+			fi
+			if [ "$M_CTX" = auto ]; then kv="auto"; ctxs="auto (fit)"; tot="?"
+			else
+				kv=$(kv_mib "$M_CTX" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
+				if [ "$A_nkvo" = on ] && ! star; then
+					tot=$((model + cmp)); kvwhere=" (in system RAM)"
+				else
+					tot=$((model + kv + cmp))
+				fi
+				kv=$(hmib "$kv"); tot=$(hmib "$tot"); ctxs=$M_CTX
+			fi
+			[ -n "$A_cpumoe" ] && ! star && tot="$tot minus the CPU experts"
+			star && [ "$Q_SSD" = on ] && tot="$tot (rough: streamed from disk)"
+			if d --title "Summary" --yes-label "Save" --no-label "Back" --yesno \
+"Engine:    $(engine_label)
+Model:     $M_PATH
+Vision:    ${M_MMPROJ:+$(basename "$M_MMPROJ")}${M_MMPROJ:-off}
+Context:   $ctxs tokens, KV $M_KV$( star && echo ", ${Q_SESS:-1} session(s), MTP $Q_MTP" || echo ", $M_NP slot(s)")
+Estimate:  weights $(hmib "$model") + KV $kv$kvwhere + compute ~$(hmib "$cmp")
+           = $tot of $(hmib "$budget") GPU memory
+Server:    http://$(hostname):$M_PORT/v1$( star || echo "  (model name ${M_ALIAS})")
+Web UI:    $( [ "$M_WEBUI" = on ] && ! star && echo "http://$(hostname):$M_PORT/" || echo off )
+
+$(engine_bin) $(engine_args | fold -s -w 64 | sed '2,$s/^/             /')
+
+Save as a profile and run it?" 0 0; then
+				# Editing keeps its own name; a new profile gets a free one.
+				if [ -n "$P_NAME" ]; then
+					name=$(profile_ask_name_safe "$P_NAME" "$P_NAME") || { step=7; continue; }
+				else
+					name=$(profile_ask_name_safe "$(profile_unique_name "$M_ALIAS")") || { step=7; continue; }
+				fi
+				P_NAME=$name
+				mkdir -p "$PROFILE_DIR"
+				state_save "$(profile_file "$name")"
+				state_save
+				echo "$name" > "$ACTIVE_FILE"
+				if [ "$(server_mode)" = swap ]; then
+					swap_refresh
+				else
+					write_llama_conf
+				fi
+				RESTART_LLAMA=1
+				return 0
+			fi
+			step=7 ;;
+		esac
+	done
+}
+
+# ==================================================== server mode ========
+# "single": the service runs the active profile (default).
+# "swap":   llama-swap serves ALL profiles on one port. A request's "model"
+#           field (the profile name) picks the profile; llama-swap stops the
+#           running engine and starts that one (one at a time, whatever its
+#           engine: llama.cpp, QuarkStar or PreonStar). The active profile is
+#           preloaded at start. llama-swap itself takes ~35 MB of RAM; its
+#           web UI is at /ui. Replaces 0.7's shelved llama.cpp router mode.
+
+MODE_FILE=/etc/moraine/server-mode
+SWAP_YAML=/etc/moraine/llama-swap.yaml
+SWAP_TTL_FILE=/etc/moraine/swap-ttl
+SWAP_BIN=/usr/bin/llama-swap
+LLAMA_RUN=/usr/libexec/moraine/llama-run
+
+server_mode() {
+	[ -x "$SWAP_BIN" ] && [ "$(cat "$MODE_FILE" 2>/dev/null)" = swap ] && echo swap || echo single
+}
+# Seconds of inactivity before llama-swap unloads a model (0 = never).
+swap_ttl() { local v; v=$(cat "$SWAP_TTL_FILE" 2>/dev/null); is_uint "$v" && echo "$v" || echo 0; }
+
+# Load a profile's settings and metadata (in a subshell), fixing an engine
+# that can't run its model, as the wizard does.
+swap_profile_load() {   # name -> 0 if its model is there
+	state_load "$(profile_file "$1")"
+	model_exists "$M_PATH" || return 1
+	model_meta "$M_PATH" >/dev/null 2>&1
+	star && ! star_ok && engine_set llama
+	star && q36_meta_fixup
+	return 0
+}
+
+# The command that runs a profile's engine behind llama-swap: the same
+# arguments as single mode, on 127.0.0.1 and the port llama-swap assigns.
+swap_profile_cmd() {   # (after swap_profile_load)
+	local ctx=
+	[ "$M_CTX" = auto ] || ctx=$M_CTX
+	star && [ -z "$ctx" ] && ctx=32768
+	if star; then
+		echo "$LLAMA_RUN $M_ENGINE --vulkan --host 127.0.0.1 --port \${PORT} -m $M_PATH${ctx:+ -c $ctx} $(engine_args)"
+	else
+		echo "$LLAMA_RUN llama --host 127.0.0.1 --port \${PORT} -m $M_PATH${ctx:+ -c $ctx} $(engine_args)"
+	fi
+}
+
+# One "models:" entry of the llama-swap config (prints nothing if the
+# profile's model is missing).
+swap_entry() {   # name
+	(
+	swap_profile_load "$1" || exit 0
+	local ctx=$M_CTX
+	star && [ "$ctx" = auto ] && ctx=32768
+	printf '  "%s":\n' "$1"
+	printf '    name: "%s"\n' "$1"
+	printf '    description: "%s: %s, %s tokens"\n' "$(engine_label)" "$(model_label_bcq "$M_PATH")" "$ctx"
+	printf '    cmd: |\n      %s\n' "$(swap_profile_cmd)"
+	printf '    proxy: "http://127.0.0.1:${PORT}"\n'
+	# llama.cpp answers /health while loading (503) and when ready; the
+	# star engines open their port only once the model is loaded.
+	# (PreonStar has /health too, since December 2026.)
+	if [ "$M_ENGINE" = q36 ]; then printf '    checkEndpoint: "/v1/models"\n'; else printf '    checkEndpoint: "/health"\n'; fi
+	# The profile's alias (llama.cpp's model name in single mode) also
+	# selects it, so clients set up for single mode keep working. Aliases
+	# must be unique and must not be another profile's name.
+	if [ -n "$M_ALIAS" ] && [ "$M_ALIAS" != "$1" ] && [ ! -f "$(profile_file "$M_ALIAS")" ] &&
+	   ! grep -qxF "$M_ALIAS" "$TMP/swap-aliases" 2>/dev/null; then
+		echo "$M_ALIAS" >> "$TMP/swap-aliases"
+		printf '    aliases:\n      - "%s"\n' "$M_ALIAS"
+	fi
+	)
+}
+
+# API keys of all profiles: in swap mode llama-swap checks them, and any
+# of them opens every profile (the star engines included).
+swap_keys() {
+	local p
+	for p in $(profile_list); do
+		( state_load "$(profile_file "$p")"; [ -n "$M_APIKEY" ] && echo "$M_APIKEY" )
+	done | awk '!seen[$0]++'
+}
+
+# Write /etc/moraine/llama-swap.yaml from the profiles and check it with
+# llama-swap -validate. Prints the problem and returns 1 on failure.
+gen_swap_yaml() {   # profile to preload (may be empty)
+	local p lt n k pre=
+	lt=$(conf_get "$LLAMA_CONF" LLAMA_LOAD_TIMEOUT); : "${lt:=900}"
+	[ -n "$1" ] && ( swap_profile_load "$1" ) && pre=$1
+	mkdir -p "${SWAP_YAML%/*}"
+	{
+		echo "# Generated by moraine-setup $(date '+%Y-%m-%d %H:%M') from /etc/moraine/profiles."
+		echo "# Do not edit: it is rewritten whenever a profile changes."
+		echo "healthCheckTimeout: $lt"
+		echo 'logToStdout: "proxy,upstream"'
+		echo "startPort: 10001"
+		echo "globalTTL: $(swap_ttl)"
+		echo "unloadTimeout: 15"
+		echo "helpagent:"
+		echo "  disable: true"
+		echo "performance:"
+		echo "  every: 15s"
+		n=0
+		for k in $(swap_keys); do
+			[ $n -eq 0 ] && echo "apiKeys:"
+			printf '  - "%s"\n' "$k"; n=$((n + 1))
+		done
+		if [ -n "$pre" ]; then
+			echo "hooks:"
+			echo "  on_startup:"
+			echo "    preload:"
+			printf '      - "%s"\n' "$pre"
+		fi
+		echo "models:"
+		: > "$TMP/swap-aliases"
+		for p in $(profile_list); do swap_entry "$p"; done
+	} > "$SWAP_YAML.new"
+	chmod 640 "$SWAP_YAML.new"
+	chgrp llama "$SWAP_YAML.new" 2>/dev/null
+	if ! grep -q '^  "' "$SWAP_YAML.new"; then
+		rm -f "$SWAP_YAML.new"; echo "no profile has its model available"; return 1
+	fi
+	if ! n=$("$SWAP_BIN" -config "$SWAP_YAML.new" -validate 2>&1); then
+		rm -f "$SWAP_YAML.new"; echo "$n" | tail -n 3; return 1
+	fi
+	mv -f "$SWAP_YAML.new" "$SWAP_YAML"
+}
+
+# The service configuration for swap mode. The active profile's engine,
+# model and arguments are kept for the start checks, readahead tuning and
+# the loading display.
+write_swap_conf() {   # profile to preload (may be empty)
+	local bp lt vars= port=8080 key
+	if [ -n "$1" ] && [ -f "$(profile_file "$1")" ]; then
+		vars=$( swap_profile_load "$1" &&
+			printf 'LLAMA_ENGINE="%s"\nLLAMA_MODEL="%s"\nLLAMA_ARGS="%s"\nLLAMA_CTX="%s"\n' \
+				"${M_ENGINE:-llama}" "$M_PATH" "$(engine_args)" "$( [ "$M_CTX" = auto ] || echo "$M_CTX")" &&
+			conf_extra )
+		port=$( state_load "$(profile_file "$1")"; echo "${M_PORT:-8080}" )
+	fi
+	key=$(swap_keys | head -n1)
+	bp=$(conf_get "$LLAMA_CONF" LLAMA_BOOT_PROGRESS); : "${bp:=yes}"
+	lt=$(conf_get "$LLAMA_CONF" LLAMA_LOAD_TIMEOUT); : "${lt:=900}"
+	backup "$LLAMA_CONF"
+	cat > "$LLAMA_CONF" <<EOT
+# Written by moraine-setup $(date '+%Y-%m-%d %H:%M'): SWAP mode (llama-swap).
+# Every profile is served from $SWAP_YAML; a request's "model" picks one.
+LLAMA_MODE="swap"
+LLAMA_SWAP_CONFIG="$SWAP_YAML"
+LLAMA_ACTIVE="$( [ -n "$vars" ] && echo "$1")"
+$vars
+LLAMA_HOST="0.0.0.0"
+LLAMA_PORT="$port"
+LLAMA_API_KEY="$key"
+LLAMA_BOOT_PROGRESS="$bp"
+LLAMA_LOAD_TIMEOUT="$lt"
+LLAMA_LOG_MAX_KB="10240"
+EOT
+	chmod 600 "$LLAMA_CONF"
+	sync_esp_conf
+}
+
+# After profiles were added/renamed/deleted/edited: rewrite the config.
+# llama-swap runs with -watch-config and picks it up by itself.
+swap_refresh() {
+	[ "$(server_mode)" = swap ] || return 0
+	local err
+	err=$(gen_swap_yaml "$(profile_active)") || msg "The llama-swap configuration was not updated:
+$err" "Swap mode"
+	write_swap_conf "$(profile_active)"
+	return 0
+}
+
+# Make NAME the active (preloaded) profile and restart the service.
+swap_activate() {   # name
+	local err
+	err=$(gen_swap_yaml "$1") || { msg "Could not write the llama-swap configuration:
+$err" "Swap mode"; return 1; }
+	write_swap_conf "$1"
+	echo "$1" > "$ACTIVE_FILE"
+	rc-update add llama-server default >/dev/null 2>&1
+	: > /run/moraine-no-load-progress
+	rc-service llama-server restart >/dev/null 2>&1
+	rm -f /run/moraine-no-load-progress
+}
+
+server_mode_menu() {
+	local cur m off err t
+	[ -x "$SWAP_BIN" ] || { msg "llama-swap is not installed (apk add llama-swap)." "Server mode"; return 0; }
+	cur=$(server_mode)
+	m=$(d --title "Server mode" --default-item "$cur" --cancel-label "Back" --menu \
+"single  The active profile runs; switch profiles here or on the admin
+        page. Simplest; the memory checks cover everything.
+
+swap    llama-swap serves ALL profiles on port $(conf_get "$LLAMA_CONF" LLAMA_PORT):
+        the \"model\" of each API request (a profile name) picks one; the
+        running engine is stopped and that profile started (one at a
+        time, any engine). The active profile loads at start. API keys
+        of all profiles apply to all. Web UI: http://$(hostname):PORT/ui
+        Costs ~35 MB of RAM. Switching takes a model load (seconds to
+        minutes).
+
+Currently: $cur$( [ "$cur" = swap ] && echo ", unload after $(swap_ttl)s idle (0 = never)")" 0 0 0 \
+		single "One profile at a time, switch here" \
+		swap   "All profiles, switched by the API request" \
+		ttl    "Swap mode: unload an idle model after... ($(swap_ttl)s)") || return 0
+	if [ "$m" = ttl ]; then
+		t=$(d --title "Idle unload (swap mode)" --inputbox \
+"Seconds without requests before llama-swap unloads the model and frees
+the GPU memory (0 = keep it loaded until another profile is asked for).
+The next request loads it again." 0 0 "$(swap_ttl)") || return 0
+		is_uint "$t" || { msg "A number of seconds, 0 for never." "Invalid"; return 0; }
+		echo "$t" > "$SWAP_TTL_FILE"
+		[ "$cur" = swap ] && swap_refresh
+		return 0
+	fi
+	[ "$m" = "$cur" ] && return 0
+	[ -n "$(profile_list)" ] || { msg "Create a profile first (LLM server setup)." "Server mode"; return 0; }
+	if [ "$m" = swap ]; then
+		err=$(gen_swap_yaml "$(profile_active)") || { msg "Could not write the llama-swap configuration:
+$err" "Server mode"; return 0; }
+		echo swap > "$MODE_FILE"
+		write_swap_conf "$(profile_active)"
+	else
+		echo single > "$MODE_FILE"
+		( state_load "$(profile_file "$(profile_active)")"; model_exists "$M_PATH" && model_meta "$M_PATH"; write_llama_conf )
+	fi
+	if yesno "Server mode set to \"$m\". Restart the LLM server now?" "Server mode"; then
+		off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+		: > /run/moraine-no-load-progress
+		rc-service llama-server restart >/dev/null 2>&1
+		rm -f /run/moraine-no-load-progress
+		if wait_health "$off"; then
+			msg "The LLM server is running in $m mode.$( [ "$m" = swap ] && printf '\nModels (profile names): http://%s:%s/v1/models\nllama-swap UI: http://%s:%s/ui' "$(hostname)" "$(conf_get "$LLAMA_CONF" LLAMA_PORT)" "$(hostname)" "$(conf_get "$LLAMA_CONF" LLAMA_PORT)")" "Server mode"
+		else
+			llama_fail_report
+		fi
+	else
+		RESTART_LLAMA=1
+	fi
+}
+
+# ======================================================== profiles ========
+# A profile is a saved set of wizard answers (model + every setting), in
+# the same format as the wizard state file. Activating one writes the
+# llama-server configuration and restarts the server.
+
+PROFILE_DIR=/etc/moraine/profiles
+ACTIVE_FILE=/etc/moraine/active-profile
+
+profile_active() { cat "$ACTIVE_FILE" 2>/dev/null; }
+profile_file() { echo "$PROFILE_DIR/$1.profile"; }
+profile_list() { ls "$PROFILE_DIR"/*.profile 2>/dev/null | sed 's#.*/##; s/\.profile$//' | sort; }
+
+profile_valid_name() {
+	case $1 in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	[ ${#1} -le 40 ]
+}
+
+# Summary line for lists: model, context, KV
+profile_summary() {
+	( state_load "$(profile_file "$1")"
+	  printf '%s  ctx %s  KV %s%s' "$(model_label "$M_PATH")" "$M_CTX" "$M_KV" "$( star && echo "  [$(engine_label)]")" )
+}
+
+# Turn anything (a model alias, a file name) into a valid profile name.
+profile_sanitize() {
+	local n
+	n=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-34)
+	echo "${n:-profile}"
+}
+
+# First free name: base, base-2, base-3 ... ($2 = a name that counts as free,
+# i.e. the profile being edited).
+profile_unique_name() {   # base [own-name]
+	local base i=2 n
+	base=$(profile_sanitize "$1"); n=$base
+	while [ -f "$(profile_file "$n")" ] && [ "$n" != "$2" ]; do
+		n="$base-$i"; i=$((i + 1))
+	done
+	echo "$n"
+}
+
+# Ask for a name; an existing name other than $2 needs explicit confirmation.
+profile_ask_name_safe() {   # default [own-name]
+	local n
+	while :; do
+		n=$(profile_ask_name "$1") || return 1
+		if [ -f "$(profile_file "$n")" ] && [ "$n" != "$2" ]; then
+			yesno "A profile named \"$n\" already exists.
+
+Replace it with these settings?" "Profile exists" || { set -- "$(profile_unique_name "$n")" "$2"; continue; }
+		fi
+		echo "$n"; return 0
+	done
+}
+
+profile_ask_name() {   # default -> name on stdout
+	local n
+	while :; do
+		n=$(d --title "Save as profile" --inputbox \
+"Profile name (letters, digits, . _ -). Saving under an existing name
+replaces that profile." 0 64 "$1") || return 1
+		profile_valid_name "$n" && { echo "$n"; return 0; }
+		msg "Use only letters, digits, dot, dash and underscore (max 40)." "Profile name"
+	done
+}
+
+# First run after upgrading: turn the existing configuration into a profile.
+profile_migrate() {
+	[ -n "$(profile_list)" ] && return 0
+	[ -f "$STATE" ] || return 0
+	mkdir -p "$PROFILE_DIR"
+	( state_load; P_NAME=default; state_save "$(profile_file default)" )
+	echo default > "$ACTIVE_FILE"
+}
+
+profile_activate() {   # name
+	local off
+	state_load "$(profile_file "$1")"
+	[ -r "$M_PATH" ] || { msg "The model of profile \"$1\" is missing:
+$M_PATH" "Profile"; return 1; }
+	if [ "$(server_mode)" = swap ]; then
+		off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+		state_save
+		swap_activate "$1" || return 0
+		RESTART_LLAMA=
+		if wait_health "$off"; then
+			msg "Profile \"$1\" is loaded (swap mode; other profiles load on request):
+  http://$(hostname):$(conf_get "$LLAMA_CONF" LLAMA_PORT)/v1   (model name: $1)
+  llama-swap UI: http://$(hostname):$(conf_get "$LLAMA_CONF" LLAMA_PORT)/ui" "Profile active"
+		else
+			llama_fail_report
+		fi
+		return 0
+	fi
+	state_save                 # becomes the wizard default
+	write_llama_conf
+	echo "$1" > "$ACTIVE_FILE"
+	rc-update add llama-server default >/dev/null 2>&1
+	off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+	: > /run/moraine-no-load-progress
+	rc-service llama-server restart >/dev/null 2>&1
+	rm -f /run/moraine-no-load-progress
+	RESTART_LLAMA=
+	if wait_health "$off"; then
+		msg "Profile \"$1\" is running on $(engine_label):
+  http://$(hostname):$M_PORT/v1$( star || echo "   (model name: $M_ALIAS)")" "Profile active"
+	else
+		llama_fail_report
+	fi
+}
+
+profile_menu_one() {   # name
+	local n=$1 c new
+	while :; do
+		c=$(d --title "Profile: $n" --cancel-label "Back" --menu \
+"$(profile_summary "$n")
+$( [ "$(profile_active)" = "$n" ] && echo "(active)" )" 0 0 0 \
+			activate  "Activate: load this model and settings now" \
+			edit      "Edit settings (wizard)" \
+			duplicate "Duplicate" \
+			rename    "Rename" \
+			delete    "Delete") || return 0
+		case $c in
+		activate) profile_activate "$n"; return 0 ;;
+		edit) llama_wizard "$n"; return 0 ;;
+		duplicate)
+			new=$(profile_ask_name_safe "$(profile_unique_name "$n-copy")") || continue
+			cp "$(profile_file "$n")" "$(profile_file "$new")"
+			sed -i "s/^P_NAME=.*/P_NAME='$new'/" "$(profile_file "$new")"
+			swap_refresh
+			msg "Copied to \"$new\"." "Profile" ;;
+		rename)
+			new=$(profile_ask_name_safe "$n" "$n") || continue
+			[ "$new" = "$n" ] && continue
+			mv "$(profile_file "$n")" "$(profile_file "$new")"
+			sed -i "s/^P_NAME=.*/P_NAME='$new'/" "$(profile_file "$new")"
+			[ "$(profile_active)" = "$n" ] && echo "$new" > "$ACTIVE_FILE"
+			swap_refresh
+			n=$new ;;
+		delete)
+			yesno "Delete profile \"$n\"? The model file is not touched.$( [ "$(profile_active)" = "$n" ] && printf '\nIt is the active profile: the server keeps running with it until\nyou activate another one.')" "Delete profile" || continue
+			rm -f "$(profile_file "$n")"
+			[ "$(profile_active)" = "$n" ] && rm -f "$ACTIVE_FILE"
+			swap_refresh
+			return 0 ;;
+		esac
+	done
+}
+
+profiles_menu() {
+	local c p act
+	profile_migrate
+	while :; do
+		act=$(profile_active)
+		set --
+		for p in $(profile_list); do
+			set -- "$@" "$p" "$( [ "$p" = "$act" ] && printf '* ' || printf '  ')$(profile_summary "$p")"
+		done
+		[ $# -eq 0 ] && set -- "-" "(no profiles yet)"
+		c=$(d --title "Model profiles" --cancel-label "Back" --menu \
+"A profile is a model with all its settings. Pick one to activate,
+edit, copy or delete it. * = active." \
+			$(menu_dims 2 $(( $# / 2 + 1 )) 0) "$@" \
+			"+" "New profile (setup wizard)") || return 0
+		case $c in
+			-) ;;
+			+) llama_wizard "" new ;;
+			*) profile_menu_one "$c" ;;
+		esac
+	done
+}
+
+# ======================================================== downloads =======
+# Hugging Face search / URL downloads into /models. The download itself is
+# moraine-download, started detached: it keeps going when you leave this
+# screen or log out, and the admin page shows the same list.
+
+DLD=/usr/libexec/moraine/moraine-download
+DL_DIR=/run/moraine/dl
+HF_TOKEN_FILE=/etc/moraine/hf-token
+HF=https://huggingface.co
+HF_LAST_QUERY=
+
+mibs() { awk -v b="${1:-0}" 'BEGIN { printf "%d MiB", b / 1048576 }'; }
+dur() {
+	local s=${1:-0}
+	if [ "$s" -ge 3600 ]; then printf '%d h %d min' $((s / 3600)) $((s % 3600 / 60))
+	elif [ "$s" -ge 60 ]; then printf '%d min %d s' $((s / 60)) $((s % 60))
+	else printf '%d s' "$s"; fi
+}
+dl_kv() { sed -n "s/^$2=//p" "$DL_DIR/$1.state" 2>/dev/null | head -n1; }
+free_bytes() { df -Pk "$MODEL_DIR" | awk 'NR==2 { printf "%.0f", $4 * 1024 }'; }
+
+dl_busy() {   # name
+	local pid
+	pid=$(dl_kv "$1" pid)
+	case $(dl_kv "$1" status) in
+		downloading|starting|checking|pruning) [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null ;;
+		*) return 1 ;;
+	esac
+}
+
+# Remove the list entry of a download (and its partial files).
+dl_forget() {   # name
+	local n=${1:?} dir
+	dir=$(dl_kv "$n" dir); dir=${dir:-$MODEL_DIR}
+	case $n in
+		*-00001-of-*.gguf) rm -f "${dir:?}/${n%-00001-of-*.gguf}"-*-of-*.gguf.part ;;
+		*) rm -f "${dir:?}/$n.part" ;;
+	esac
+	rm -f "${DL_DIR:?}/$n.state"
+}
+
+# Fetch a Hugging Face API URL to a file (with the token, if saved).
+hf_api() {   # url outfile
+	if [ -s "$HF_TOKEN_FILE" ]; then
+		wget -q -T 20 -O "$2" --header "Authorization: Bearer $(cat "$HF_TOKEN_FILE")" "$1" 2>/dev/null
+	else
+		wget -q -T 20 -O "$2" "$1" 2>/dev/null
+	fi
+}
+
+dl_start() {   # hf REPO FILE TOTAL | url URL NAME | hfrepo REPO NAME TOTAL | prune SRC POLICY
+	local name i=0
+	local a=$1; [ "$a" = -d ] && a=$3
+	case $a in
+		hf)  if [ "$1" = -d ]; then name=${5##*/}; else name=${3##*/}; fi ;;
+		hfrepo) if [ "$1" = -d ]; then name=${5:-${4##*/}}; else name=${3:-${2##*/}}; fi ;;
+		url) if [ "$1" = -d ]; then name=$5; else name=$3; fi ;;
+		prune) name=$(basename "$2"); name="${name%.*}-vocab-$3.gguf" ;;
+	esac
+	if dl_busy "$name"; then dl_watch "$name"; return; fi
+	rm -f "${DL_DIR:?}/${name:?}.state"
+	setsid "$DLD" "$@" </dev/null >/dev/null 2>&1 &
+	# Wait for the downloader to write its first state.
+	while [ ! -f "$DL_DIR/$name.state" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+	dl_watch "$name"
+}
+
+# Live progress. Returns when the download ends or the user leaves.
+dl_watch() {   # name
+	local n=$1 st have total rate eta pct line key
+	while :; do
+		st=$(dl_kv "$n" status)
+		have=$(dl_kv "$n" have); total=$(dl_kv "$n" total)
+		rate=$(dl_kv "$n" rate); eta=$(dl_kv "$n" eta)
+		is_uint "$have" || have=0; is_uint "$total" || total=0; is_uint "$rate" || rate=0
+		case $st in
+		downloading|starting|checking|pruning) ;;
+		done)   if [ "$(dl_kv "$n" kind)" = prune ]; then
+				msg "$n written ($(mibs "$have")).
+$(dl_kv "$n" message)
+
+The original is unchanged. Use the new file in a profile (llama.cpp or
+PreonStar; QuarkStar needs the full vocabulary): Model profiles." "Vocabulary pruned"
+			else
+				msg "$n downloaded ($(mibs "$have")).
+$(dl_kv "$n" message)
+
+Use it in a profile: Model profiles -> New profile." "Download finished"
+			fi; return 0 ;;
+		'')     msg "The download of $n did not start." "Download"; return 1 ;;
+		*)      msg "$n: $st
+$(dl_kv "$n" message)" "Download $st"; return 1 ;;
+		esac
+		pct=0; [ "$total" -gt 0 ] && pct=$(( have * 100 / total ))
+		line="$(mibs "$have")"
+		if [ "$total" -gt 0 ]; then line="$line of $(mibs "$total")"; else line="$line (size not known yet)"; fi
+		[ "$rate" -gt 0 ] && line="$line
+Speed:      $(awk -v r="$rate" 'BEGIN { printf "%.1f MiB/s", r / 1048576 }')"
+		is_uint "$eta" && [ "$rate" -gt 0 ] && line="$line
+Time left:  about $(dur "$eta")"
+		[ "$st" = checking ] && line="$line
+Checking the file ..."
+		[ "$st" = pruning ] && line="$line
+$(dl_kv "$n" message)"
+		dialog --backtitle "$BT" --title "$( [ "$(dl_kv "$n" kind)" = prune ] && echo Writing || echo Downloading) $n" --mixedgauge \
+"From: $(dl_kv "$n" repo)
+Done:       $line
+
+[B]: back (the download continues in the background)
+[C]: cancel the download" 15 76 "$pct"
+		key=
+		read -r -s -n 1 -t 2 key < /dev/tty 2>/dev/null || :
+		case $key in
+		b|B|q|Q) return 0 ;;
+		c|C)
+			if yesno "Cancel the download of $n?
+The partial file is deleted." "Cancel download"; then
+				kill "$(cat "$DL_DIR/$n.wget" 2>/dev/null)" "$(dl_kv "$n" pid)" 2>/dev/null
+				sleep 1
+				msg "Download of $n cancelled." "Download"; return 0
+			fi ;;
+		esac
+	done
+}
+
+hf_search() {
+	local q enc out rows c id dl
+	q=$(d --title "Hugging Face" --inputbox \
+"Search GGUF models on Hugging Face (most downloaded first).
+Examples: qwen3 8b, gemma 3 12b, llama 3.2, mistral small" 0 70 "$HF_LAST_QUERY") || return 0
+	[ -n "$q" ] || return 0
+	HF_LAST_QUERY=$q
+	enc=$(jq -rn --arg q "$q" '$q | @uri')
+	out=$TMP/hf-search.json
+	dialog --backtitle "$BT" --infobox "Searching Hugging Face for \"$q\" ..." 3 70
+	if ! hf_api "$HF/api/models?filter=gguf&sort=downloads&limit=40&search=$enc" "$out"; then
+		msg "Could not reach huggingface.co. Is the box online (DNS, gateway)?" "Hugging Face"; return 0
+	fi
+	rows=$(jq -r 'if type == "array" then .[] | [.id, (.downloads // 0 | tostring)] | @tsv else empty end' "$out" 2>/dev/null)
+	[ -n "$rows" ] || { msg "Nothing found for \"$q\"." "Hugging Face"; return 0; }
+	while :; do
+		set --
+		while IFS="$(printf '\t')" read -r id dl; do
+			set -- "$@" "$id" "$(printf '%9s downloads' "$dl")"
+		done <<EOF
+$rows
+EOF
+		c=$(d --title "Search: $q" --cancel-label "Back" --menu \
+"Pick a repository to see its GGUF files." $(menu_dims 1 $(( $# / 2 )) 100) "$@") || return 0
+		hf_files "$c"
+	done
+}
+
+hf_files() {   # repo
+	local repo=$1 out list i c key sz parts kind tag file total free
+	out=$TMP/hf-tree.json
+	dialog --backtitle "$BT" --infobox "Loading the file list of $repo ..." 3 76
+	if ! hf_api "$HF/api/models/$repo/tree/main?recursive=true" "$out"; then
+		msg "Could not list $repo.
+Gated or private repository? Save a token (Download models -> token)." "Hugging Face"; return 0
+	fi
+	# One line per downloadable thing: KEY<TAB>BYTES<TAB>PARTS<TAB>KIND.
+	# Split models (-0000N-of-0000M) are grouped under their first part.
+	list=$(jq -r '
+		def key: sub("-[0-9]{5}-of-(?<n>[0-9]{5})\\.gguf$"; "-00001-of-\(.n).gguf"; "i");
+		if type != "array" then empty else
+		[ .[] | select(.type == "file" and (.path | test("\\.gguf$"; "i")))
+		      | { path, size: (.lfs.size // .size // 0) } ]
+		| group_by(.path | key)
+		| map({ key: (.[0].path | key), size: (map(.size) | add), parts: length })
+		| sort_by((.key | test("mmproj"; "i")), .key)
+		| .[] | [ .key, (.size | tostring), (.parts | tostring),
+		          (if (.key | test("mmproj"; "i")) then "vision" else "model" end) ] | @tsv
+		end' "$out" 2>/dev/null)
+	[ -n "$list" ] || { msg "No GGUF files in $repo." "Hugging Face"; return 0; }
+	while :; do
+		set --; i=0
+		while IFS="$(printf '\t')" read -r key sz parts kind; do
+			i=$((i + 1))
+			tag="$(mibs "$sz")"
+			[ "$parts" -gt 1 ] && tag="$tag, $parts parts"
+			[ "$kind" = vision ] && tag="$tag, vision projector"
+			set -- "$@" "$i" "${key##*/}  ($tag)"
+		done <<EOF
+$list
+EOF
+		c=$(d --title "$repo" --cancel-label "Back" --menu \
+"Free space in /models: $(mibs "$(free_bytes)")
+The file size is roughly the GPU memory the weights need, plus KV
+cache and compute buffers (a 16 GB board fits about 12000 MiB)." $(menu_dims 3 $(( $# / 2 )) 100) "$@") || return 0
+		file=$(printf '%s\n' "$list" | sed -n "${c}p" | cut -f1)
+		total=$(printf '%s\n' "$list" | sed -n "${c}p" | cut -f2)
+		is_uint "$total" || total=0
+		free=$(free_bytes)
+		if [ -e "$MODEL_DIR/${file##*/}" ]; then
+			msg "${file##*/} is already in /models." "Hugging Face"; continue
+		fi
+		if [ "$total" -gt 0 ] && [ $((total / 1048576 + 1)) -ge $((free / 1048576)) ]; then
+			msg "Not enough space in /models:
+$(mibs "$free") free, $(mibs "$total") needed." "Hugging Face"; continue
+		fi
+		yesno "Download from $repo:
+
+  ${file##*/}
+  $(mibs "$total")
+
+into /models? It runs in the background; you can leave this screen." "Download" || continue
+		dl_start hf "$repo" "$file" "$total"
+		return 0
+	done
+}
+
+url_download() {
+	local u nm
+	u=$(d --title "Download from a URL" --inputbox \
+"Direct http(s) link to a .gguf file. For a split model give the
+first part (...-00001-of-0000N.gguf); the other parts come from the
+same folder. Hugging Face page links (/blob/) are converted." 0 76) || return 0
+	[ -n "$u" ] || return 0
+	case $u in http://?*|https://?*) ;; *) msg "Give an http:// or https:// link." "URL"; return 0 ;; esac
+	case $u in *[!-A-Za-z0-9._~:/?#@!\&+,\;=%]*) msg "The URL contains characters that are not allowed (spaces or quotes?)." "URL"; return 0 ;; esac
+	nm=${u%%[?#]*}; nm=${nm##*/}
+	# A split model keeps the server's part names.
+	case $nm in *-00001-of-*.gguf|*-00001-of-*.GGUF) dl_start url "$u" "$nm"; return ;; esac
+	while :; do
+		nm=$(d --title "Download from a URL" --inputbox "Save in /models as:" 0 70 "$nm") || return 0
+		case $nm in
+			''|*[!A-Za-z0-9._-]*|.*) msg "Use only letters, digits, dot, dash and underscore." "File name"; continue ;;
+			*.gguf|*.GGUF) ;;
+			*) msg "The name must end in .gguf (only GGUF models can be used)." "File name"; continue ;;
+		esac
+		[ -e "$MODEL_DIR/$nm" ] && { msg "$nm already exists in /models." "File name"; continue; }
+		break
+	done
+	dl_start url "$u" "$nm"
+}
+
+downloads_list() {
+	local c rc f n st have total pct dd
+	while :; do
+		set --
+		for f in "$DL_DIR"/*.state; do
+			[ -f "$f" ] || continue
+			n=$(basename "$f" .state)
+			st=$(dl_kv "$n" status); have=$(dl_kv "$n" have); total=$(dl_kv "$n" total)
+			is_uint "$have" || have=0
+			pct=; is_uint "$total" && [ "$total" -gt 0 ] && pct=" $(( have * 100 / total ))%"
+			set -- "$@" "$n" "$st$pct"
+		done
+		[ $# -eq 0 ] && { msg "No downloads since the last boot." "Downloads"; return 0; }
+		c=$(d --title "Downloads" --cancel-label "Back" --extra-button --extra-label "Clear finished" --menu \
+"Downloads since boot. Pick one for progress, cancel or retry.
+Clearing the list deletes the partial files of failed downloads." $(menu_dims 2 $(( $# / 2 )) 90) "$@")
+		rc=$?
+		case $rc in
+		3)	for f in "$DL_DIR"/*.state; do
+				[ -f "$f" ] || continue
+				n=$(basename "$f" .state)
+				dl_busy "$n" || dl_forget "$n"
+			done
+			continue ;;
+		0) ;;
+		*) return 0 ;;
+		esac
+		if dl_busy "$c"; then dl_watch "$c"; continue; fi
+		case $(dl_kv "$c" status) in
+		failed|cancelled)
+			if yesno "$c: $(dl_kv "$c" status)
+$(dl_kv "$c" message)
+
+Retry? A partial download resumes where it stopped." "Download"; then
+				dd=$(dl_kv "$c" dir); dd=${dd:-$MODEL_DIR}
+				case $(dl_kv "$c" kind) in
+				url)   dl_start -d "$dd" url "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
+				hfrepo) dl_start -d "$dd" hfrepo "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
+				prune) dl_start prune "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
+				*)     dl_start -d "$dd" hf "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" "$(dl_kv "$c" total)" ;;
+				esac
+			fi ;;
+		*) msg "$c: $(dl_kv "$c" status)
+$(dl_kv "$c" message)" "Download" ;;
+		esac
+	done
+}
+
+hf_token() {
+	local t
+	t=$(d --title "Hugging Face token" --insecure --passwordbox \
+"Needed only for gated or private models. Stored root-only on this box
+and sent only to huggingface.co. $( [ -s "$HF_TOKEN_FILE" ] && echo "A token is saved." || echo "No token saved.")
+Leave empty to remove the saved token." 0 74) || return 0
+	if [ -z "$t" ]; then rm -f /etc/moraine/hf-token; msg "Token removed." "Hugging Face"; return 0; fi
+	case $t in *[!A-Za-z0-9_-]*) msg "That does not look like a Hugging Face token." "Hugging Face"; return 0 ;; esac
+	mkdir -p /etc/moraine
+	( umask 077; printf '%s\n' "$t" > "$HF_TOKEN_FILE" )
+	msg "Token saved." "Hugging Face"
+}
+
+# The model files QuarkStar is built for (the project's download script).
+# The two vision projectors share a file name upstream, so they are saved
+# under model-specific names.
+Q36_MODELS='q2|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|11511|Qwen3.6-35B-A3B MoE, Q2 + MTP head (default)
+27b|https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ3_S.gguf|Qwen3.8-27B-UD-IQ3_S.gguf|11483|Qwen3.8-27B dense, UD-IQ3_S
+27bs|https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|9959|Qwen3.8-27B dense, GSQ-RCO IQ3_XXS + MTP (smaller)
+v36|https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf|Qwen3.6-35B-A3B-mmproj-F16.gguf|858|Vision projector for Qwen3.6-35B-A3B
+v38|https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/mmproj-F16.gguf|Qwen3.8-27B-mmproj-F16.gguf|885|Vision projector for Qwen3.8-27B
+q4|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf|Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf|19511|Qwen3.6-35B-A3B MoE, Q4 (SSD streaming, needs a fast SSD)
+flash|https://huggingface.co/Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf/resolve/main/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|48434|Qwen3.8 Flash Next, 2 parts (SSD streaming, very slow, fast SSD only)
+ink|https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ3_XXS.gguf|Inkling-2-Mini-UD-IQ3_XXS.gguf|11123|Inkling 2 Mini, UD-IQ3_XXS (the QuarkStar project file)
+vink|https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf|Inkling-2-Mini-mmproj-F16.gguf|610|Vision projector for Inkling 2 Mini (F16)
+qw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|22312|Qwen4-35B-A3B, UD-IQ2_XXS + MTP head, 2 parts (11 GB n-grams on disk)
+vqw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf|Qwen4-35B-A3B-mmproj-F16.gguf|857|Vision projector for Qwen4-35B-A3B (F16)'
+
+# PreonStar's endorsed files (BCQ builds of Qwen4 and finetunes, made with
+# github.com/Trecto34/bcq-quant; IsValorum APEX quants). PreonStar also loads QuarkStar's Qwen3.6 Q2 and Qwen3.8-27B
+# UD-IQ3_S files. A URL of hfrepo:OWNER/REPO is a whole repository,
+# downloaded as the folder NAME.
+P36_MODELS='bcq|hfrepo:Trecto/Qwen4-35B-A3B-BCQ|Qwen4-35B-A3B-BCQ|23714|Qwen4-35B-A3B, BCQ folder + MTP (fastest; 11 GB n-grams on disk)
+bcqtc|hfrepo:Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ|ThinkingCap-Qwen4-35B-A3B-BCQ|23714|ThinkingCap (Qwen4 finetune, ~29% fewer thinking tokens), BCQ
+bcqab|hfrepo:Trecto/Qwen4-35B-A3B-abliterated-BCQ|Qwen4-35B-A3B-abliterated-BCQ|23888|Qwen4-35B-A3B abliterated (uncensored), BCQ
+bcqub|hfrepo:Trecto/Qwen4-35B-A3B-Unbound-BCQ|Qwen4-35B-A3B-Unbound-BCQ|23701|Qwen4-35B-A3B Unbound v1.3 (uncensored finetune), BCQ
+q4nano|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF/resolve/main/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-00001-of-00002.gguf|Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-00001-of-00002.gguf|22660|Qwen4-35B-A3B GGUF, APEX NanoPlus-V3, 2 parts
+q4micro|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-GGUF/resolve/main/Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-00001-of-00002.gguf|Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-00001-of-00002.gguf|21098|Qwen4-35B-A3B GGUF, APEX MicroPlus-V3 (smaller), 2 parts
+q4mtp|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF/resolve/main/mtp-Qwen4-35B-A3B-Q4_0.gguf|mtp-Qwen4-35B-A3B-Q4_0.gguf|1145|MTP draft head for the Qwen4 APEX GGUFs (Q4_0)
+q4vis|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF/resolve/main/mmproj-Qwen4-35B-A3B-Q8_0.gguf|mmproj-Qwen4-35B-A3B-Q8_0.gguf|586|Vision projector for Qwen4-35B-A3B (Q8_0)
+inano|https://huggingface.co/IsValorum/Inkling-2-Mini-APEX-I-NanoPlus-V2.1-GGUF/resolve/main/Inkling-2-Mini-APEX-I-NanoPlus-V2.1.gguf|Inkling-2-Mini-APEX-I-NanoPlus-V2.1.gguf|10473|Inkling 2 Mini, APEX-I NanoPlus (fastest, most context)
+imini|https://huggingface.co/IsValorum/Inkling-2-Mini-APEX-I-MiniPlus-V2.1-GGUF/resolve/main/Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf|Inkling-2-Mini-APEX-I-MiniPlus-V2.1.gguf|12376|Inkling 2 Mini, APEX-I MiniPlus (higher quality, ~16-32K context)
+ivis|https://huggingface.co/IsValorum/Inkling-2-Mini-APEX-I-NanoPlus-V2.1-GGUF/resolve/main/mmproj-Inkling-2-Mini-Q8_0.gguf|Inkling-2-Mini-APEX-I-mmproj-Q8_0.gguf|330|Vision projector for Inkling 2 Mini (Q8_0)
+q2|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|11511|Qwen3.6-35B-A3B MoE, Q2 + MTP head (shared with QuarkStar)
+27b|https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ3_S.gguf|Qwen3.8-27B-UD-IQ3_S.gguf|11483|Qwen3.8-27B dense, UD-IQ3_S (shared with QuarkStar)'
+
+engine_downloads() {   # q36|p36
+	local c line url name size list title
+	if [ "$1" = p36 ]; then list=$P36_MODELS title="PreonStar models"
+	else list=$Q36_MODELS title="QuarkStar models"; fi
+	while :; do
+		set --
+		while IFS='|' read -r id url name size label; do
+			set -- "$@" "$id" "$(printf '%-62.62s %6s MiB%s' "$label" "$size" "$( [ -e "$MODEL_DIR/$name" ] && echo '  (have it)')")"
+		done <<EOF
+$list
+EOF
+		c=$(d --title "$title" --cancel-label "Back" --menu \
+"The model files ${title% models} is made for (other quants of the same
+models may not load in it; they still work with llama.cpp).
+Free space in /models: $(mibs "$(free_bytes)")" 0 0 0 "$@") || return 0
+		line=$(printf '%s\n' "$list" | awk -F'|' -v c="$c" '$1 == c')
+		url=$(echo "$line" | cut -d'|' -f2); name=$(echo "$line" | cut -d'|' -f3); size=$(echo "$line" | cut -d'|' -f4)
+		[ -e "$MODEL_DIR/$name" ] && { msg "$name is already in /models." "$title"; continue; }
+		[ $((size + 64)) -lt $(( $(free_bytes) / 1048576 )) ] || { msg "Not enough space in /models: $(mibs "$(free_bytes)") free, about $size MiB needed." "$title"; continue; }
+		case $c in q4|flash|qw4|bcq*|q4nano|q4micro)
+			# streamed while generating: where it lands decides the speed
+			on_usb "$MODEL_DIR" && { yesno "/models is on a USB drive. This model is read from disk while it
+generates, and USB sticks are slow at that: expect it to be slow.
+Download it here anyway?" "Slow drive" || continue; } ;;
+		esac
+		yesno "Download $name ($size MiB) into /models?
+It runs in the background; you can leave this screen." "Download" || continue
+		case $url in
+		hfrepo:*) dl_start hfrepo "${url#hfrepo:}" "$name" ;;
+		*) dl_start url "$url" "$name" "$((size * 1048576))" ;;
+		esac
+	done
+}
+
+# --- vocabulary pruning (moraine-prune-vocab, run as a background job) ---
+PRUNE_BIN=/usr/bin/moraine-prune-vocab
+PRUNE_HELP="Writes a copy of a model without the tokens your texts never need:
+most of a multilingual vocabulary is Chinese, Japanese, Korean,
+Cyrillic, Arabic, ... The rows of the embedding and output tables are
+copied unchanged (no requantization); every other tensor is identical.
+
+  english  ASCII + math, Greek, box drawing, units, currency
+  latin    english + accented Latin (French, German, Slovenian č š ž...)
+
+Removed characters can still be written, one token per byte, but the
+model was never trained on them that way: use a pruned model only for
+text in the kept scripts. Special tokens (chat, thinking, tools, image
+input) are always kept.
+
+Runs on llama.cpp and PreonStar (untested there). QuarkStar has the
+full vocabulary size built in and refuses pruned files."
+
+prune_menu() {
+	local c f pol out kept tok sv osv rows cur
+	[ -x "$PRUNE_BIN" ] || { msg "moraine-prune-vocab is not installed." "Vocabulary"; return 0; }
+	while :; do
+		set --
+		while IFS="$(printf '\t')" read -r f _; do
+			# not split files (the pruner refuses them) or BCQ folders
+			case $f in *-vocab-*.gguf|*-of-*.gguf|*mmproj*) continue ;; esac
+			[ -d "$f" ] && continue
+			set -- "$@" "$f" "$(model_label "$f") ($(hmib "$(model_size_mib "$f")"))"
+		done <<EOF
+$(list_models)
+EOF
+		[ $# -eq 0 ] && { msg "No models found in /models." "Vocabulary"; return 0; }
+		c=$(d --title "Shrink a model's vocabulary" --cancel-label "Back" --menu "$PRUNE_HELP
+
+Pick a model:" 0 0 0 "$@") || return 0
+		pol=$(d --title "Shrink a model's vocabulary" --cancel-label "Back" --default-item latin --menu \
+"$(basename "$c")
+
+Which characters must the model keep as tokens?" 0 0 0 \
+			english "English and code (ASCII + symbols)" \
+			latin   "Latin-script languages (english + accented letters)") || continue
+		dialog --backtitle "$BT" --infobox "Reading the vocabulary of $(basename "$c") ..." 3 70
+		out=$("$PRUNE_BIN" --dry-run --policy "$pol" "$c" 2>&1) || {
+			msg "Can't prune this model:
+$(printf %s "$out" | tail -n1 | sed 's/^moraine-prune-vocab: //')" "Vocabulary"; continue; }
+		g() { printf '%s\n' "$out" | sed -n "s/^$1=//p" | head -n1; }
+		kept=$(g kept) tok=$(g tokens) sv=$(g saved_bytes) osv=$(g output_saved_bytes)
+		cur=$(model_size_mib "$c")
+		yesno "$(basename "$c")
+Policy $pol: keeps $kept of $tok tokens ($(( kept * 100 / tok ))%).
+
+File:        $(hmib "$cur") -> about $(hmib $((cur - sv / 1048576)))
+GPU memory:  about $(hmib $((osv / 1048576))) less (output layer; with llama.cpp the
+             embedding table, $(hmib $(( (sv - osv) / 1048576 ))) smaller, sits in system RAM)
+New file:    $(basename "${c%.*}")-vocab-$pol.gguf, next to the original
+             (needs about $(hmib $((cur - sv / 1048576))) free; the original stays)
+
+It runs in the background and checks the result when done." "Shrink vocabulary" || continue
+		dl_start prune "$c" "$pol"
+	done
+}
+
+downloads_menu() {
+	local c
+	mkdir -p "$DL_DIR" "$MODEL_DIR"
+	while :; do
+		c=$(d --title "Download models" --cancel-label "Back" --menu \
+"Models go to /models (free: $(mibs "$(free_bytes)")). Downloads run in the
+background and are also shown on the admin web page." 0 0 0 \
+			hf    "Search Hugging Face" \
+			url   "Download from a URL" \
+			q36   "QuarkStar models (Qwen3.6, Qwen3.8, Flash Next, Inkling)" \
+			p36   "PreonStar models (Inkling 2 Mini APEX-I, Qwen)" \
+			prune "Shrink a model's vocabulary (English/Latin only)" \
+			list  "Downloads: progress, cancel, retry" \
+			token "Hugging Face token (gated models): $( [ -s "$HF_TOKEN_FILE" ] && echo saved || echo none)") || return 0
+		case $c in
+		hf)    hf_search ;;
+		url)   url_download ;;
+		q36)   engine_downloads q36 ;;
+		p36)   engine_downloads p36 ;;
+		prune) prune_menu ;;
+		list)  downloads_list ;;
+		token) hf_token ;;
+		esac
+	done
+}
+
+# ============================================================ tools =======
+
+benchmark() {
+	local out="$TMP/bench" running= off
+	state_load
+	model_exists "$M_PATH" || { msg "Configure a model first." "Benchmark"; return; }
+	if star; then
+		yesno "Runs $(engine_label)'s $( [ "$M_ENGINE" = p36 ] && echo p36-bench || echo q36-bench) on
+$(basename "$M_PATH")
+(prefill and generation at 2K and 4K tokens of context, KV $M_KV).
+
+The LLM server is stopped during the run (the model can't be loaded
+twice) and restarted afterwards. Takes a few minutes." "Benchmark" || return
+	else
+	yesno "Runs llama-bench (prompt 512 tokens, generate 128) on
+$(basename "$M_PATH")
+with the current KV/flash-attention settings.
+
+llama-server is stopped during the run (the model can't be loaded
+twice) and restarted afterwards. Takes a minute or two." "Benchmark" || return
+	fi
+	rc-service llama-server status >/dev/null 2>&1 && running=1
+	[ -n "$running" ] && rc-service llama-server stop >/dev/null 2>&1
+	clear
+	if star; then
+		echo "Running the $(engine_label) benchmark on $(basename "$M_PATH") ..."
+		q36_bench > "$out" 2>&1
+	else
+		echo "Running llama-bench on $(basename "$M_PATH") ..."
+		llama-bench -m "$M_PATH" -ngl 999 -fa "$M_FA" \
+			-ctk "${M_KV%/*}" -ctv "${M_KV#*/}" -ub "$M_UB" -p 512 -n 128 -r 2 > "$out" 2>&1
+	fi
+	if [ -n "$running" ]; then
+		off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+		: > /run/moraine-no-load-progress
+		rc-service llama-server start >/dev/null 2>&1
+		rm -f /run/moraine-no-load-progress
+		wait_health "$off"
+	fi
+	{
+		echo "CU mode: $(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null)  $(dmesg | grep -o 'active_cu_number [0-9]*' | tail -n1)"
+		echo "GPU clock max: $(gov_get frequency-range max) MHz"
+		echo
+		if star; then cat "$out"; else grep -E '^\||error|failed' "$out" || tail -n 20 "$out"; fi
+	} > "$out.show"
+	d --title "Benchmark result" --textbox "$out.show" 0 0
+}
+
+status() {
+	moraine-status > "$TMP/status" 2>&1
+	d --title "Status" --textbox "$TMP/status" 0 0
+}
+
+# Show loading progress until llama-server answers (or fails).
+# Returns 0 ready, 1 failed.
+wait_health() {   # log_offset
+	/usr/libexec/moraine/llama-load-progress --gauge --log-offset "${1:-0}" --timeout 900 |
+		d --title "Loading $(model_label "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)")" \
+		  --gauge "Starting $(engine_label "$(conf_get "$LLAMA_CONF" LLAMA_ENGINE)")..." 11 72 0
+	/usr/libexec/moraine/llm-ready 2
+}
+
+apply_changes() {
+	local ok off rc
+	for s in moraine-gtt; do rc-update add "$s" sysinit >/dev/null 2>&1; done
+	rc-update add "$GOV_SVC" default >/dev/null 2>&1
+	# A saved LLM configuration re-enables the server unless it was just
+	# disabled from the menu (then RESTART_LLAMA is cleared).
+	[ -n "$RESTART_LLAMA" ] && rc-update add llama-server default >/dev/null 2>&1
+	mkdir -p /etc/moraine && : > /etc/moraine/setup.done
+
+	if [ -n "$RESTART_GOV" ]; then gov_restart; RESTART_GOV=; fi
+
+	if [ -n "$RESTART_LLAMA" ] && [ -z "$NEED_REBOOT" ]; then
+		off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+		# Start without the service's own console progress; show ours.
+		: > /run/moraine-no-load-progress
+		rc-service llama-server restart >/dev/null 2>&1
+		rm -f /run/moraine-no-load-progress
+		if wait_health "$off"; then
+			msg "llama-server is up:
+  http://$(hostname):$(conf_get "$LLAMA_CONF" LLAMA_PORT)/v1
+
+Test:  curl http://$(hostname):$(conf_get "$LLAMA_CONF" LLAMA_PORT)/v1/models" "Running"
+		else
+			llama_fail_report
+		fi
+		RESTART_LLAMA=
+	fi
+
+	if [ -n "$NEED_REBOOT" ]; then
+		if yesno "GPU/memory settings changed and need a reboot to take effect.
+Reboot now?" "Reboot"; then
+			clear; echo "Rebooting..."; reboot; exit 0
+		fi
+		msg "Remember to reboot for the CU / GTT changes to apply." "Reboot later"
+	fi
+}
+
+
+speed_test() {
+	local f mb secs rate drate dev
+	state_load
+	f=$M_PATH
+	[ -r "$f" ] || f=$(list_models | sort -t"$(printf '\t')" -k2 -n | tail -n1 | cut -f1)
+	[ -r "$f" ] || { msg "No model file found to read. Put a .gguf in /models or on a USB drive." "Drive speed"; return; }
+	[ -d "$f" ] && f=$(ls -S "$f"/*.safetensors 2>/dev/null | head -n1)   # BCQ folder
+	[ -f "$f" ] || { msg "No model file found to read." "Drive speed"; return; }
+	mb=$(model_size_mib "$f"); [ "$mb" -gt 2048 ] && mb=2048
+	[ "$mb" -ge 64 ] || { msg "The model file is too small for a meaningful test." "Drive speed"; return; }
+	dev=$(df -P "$f" 2>/dev/null | awk 'NR==2 { print $1 }')
+	yesno "Reads the first $mb MiB of
+$f
+(on ${dev:-?}) twice with caches dropped: plain reads and O_DIRECT
+reads, to show how fast models load from that drive in each load mode.
+llama-server keeps running." "Drive speed test" || return
+	run_read() {   # extra dd flags → MB/s
+		local t0 t1
+		sync; echo 3 > /proc/sys/vm/drop_caches
+		t0=$(cut -d' ' -f1 /proc/uptime)
+		dd if="$f" of=/dev/null "$@" 2>/dev/null
+		t1=$(cut -d' ' -f1 /proc/uptime)
+		awk -v m="$mb" -v a="$t0" -v b="$t1" 'BEGIN { s = b - a; if (s <= 0) s = 0.01; printf "%.0f", m * 1.048576 / s }'
+	}
+	d --infobox "Reading $mb MiB (plain reads) ..." 3 50
+	rate=$(run_read bs=4M count=$((mb / 4)))
+	d --infobox "Reading $mb MiB (O_DIRECT, like -lm dio) ..." 3 50
+	drate=$(run_read bs=64M count=$((mb / 64)) iflag=direct)
+	secs=
+	moraine-status 2>/dev/null | sed -n '/== Storage/,/== Services/p' | grep -v '== Services' > "$TMP/stor"
+	{
+		echo "Plain reads (-lm none / mmap):  $rate MB/s"
+		echo "O_DIRECT reads (-lm dio):       $drate MB/s"
+		echo "Current load mode: $(conf_get "$LLAMA_CONF" LLAMA_ARGS | sed -n 's/.*-lm \([a-z]*\).*/\1/p')"
+		echo
+		if [ "$rate" -gt $((drate * 3 / 2)) ]; then
+			echo "Plain reads are clearly faster on this drive: use load mode 'none'"
+			echo "(LLM server setup, step 4)."; echo
+		fi
+		[ "$rate" -lt 45 ] && echo "Even plain reads are at USB 2.0 speed. Check below whether the drive
+linked at 480 Mb/s (USB 2.0 port or stick) or 5 Gb/s (slow stick)." && echo
+		cat "$TMP/stor"
+	} > "$TMP/speed"
+	d --title "Drive speed" --textbox "$TMP/speed" 0 0
+}
+
+llama_enabled() { [ -e /etc/runlevels/default/llama-server ]; }
+llama_running() { rc-service llama-server status >/dev/null 2>&1; }
+
+gpu_used_mib() {   # VRAM + GTT currently in use
+	local dev v g
+	dev=$(gpu_dev) || { echo 0; return; }
+	v=$(cat "$dev/mem_info_vram_used" 2>/dev/null || echo 0)
+	g=$(cat "$dev/mem_info_gtt_used" 2>/dev/null || echo 0)
+	echo $(( (v + g) / 1048576 ))
+}
+
+llama_start_now() {
+	local off
+	[ -r "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)" ] || {
+		msg "No usable model is configured yet. Run \"LLM server setup\" first." "LLM server"; return 1; }
+	off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
+	: > /run/moraine-no-load-progress
+	rc-service llama-server start >/dev/null 2>&1
+	rm -f /run/moraine-no-load-progress
+	wait_health "$off" && return 0
+	llama_fail_report
+	return 1
+}
+
+# Stop the running server now and free its memory; boot setting unchanged.
+llama_stop_unload() {
+	local before after
+	before=$(gpu_used_mib)
+	d --infobox "Stopping llama-server and unloading the model ..." 3 56
+	rc-service llama-server stop >/dev/null 2>&1
+	# supervise-daemon waits for exit; give the driver a moment to free buffers
+	sleep 2
+	after=$(gpu_used_mib)
+	RESTART_LLAMA=
+	msg "llama-server stopped, model unloaded.
+GPU memory in use: $(hmib "$before") -> $(hmib "$after")  (freed $(hmib $((before - after))))
+
+$(llama_enabled && echo "It will start again at the next boot (change under \"Start at boot\")." || echo "It is disabled at boot.")" "LLM server"
+}
+
+llama_run_toggle() {
+	if llama_running; then
+		yesno "Stop llama-server and unload the model from GPU memory now?" "LLM server" && llama_stop_unload
+	else
+		llama_start_now && msg "llama-server is running:
+  http://$(hostname):$(conf_get "$LLAMA_CONF" LLAMA_PORT)/v1" "LLM server"
+	fi
+}
+
+llama_boot_toggle() {
+	if llama_enabled; then
+		rc-update del llama-server default >/dev/null 2>&1
+		msg "llama-server will no longer start at boot.$(llama_running && printf '\n(It is still running now; stop it from the menu if you want.)')" "Start at boot"
+	else
+		[ -r "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)" ] || {
+			msg "No usable model is configured yet. Run \"LLM server setup\" first." "Start at boot"; return 0; }
+		rc-update add llama-server default >/dev/null 2>&1
+		msg "llama-server will start at boot." "Start at boot"
+	fi
+}
+
+gpu_monitor() {
+	command -v amdgpu_top >/dev/null || { msg "amdgpu_top is not installed (apk add amdgpu_top@testing)." "GPU monitor"; return; }
+	clear
+	echo "amdgpu_top - press q to return to moraine-setup"; sleep 1
+	amdgpu_top
+}
+
+llama_fail_report() {
+	{
+		[ -s /run/moraine/llama-start-error ] && { echo "Reason: $(cat /run/moraine/llama-start-error)"; echo; }
+		echo "Last lines of /var/log/llama-server.log:"; echo
+		tail -n 25 /var/log/llama-server.log 2>/dev/null
+	} > "$TMP/log"
+	d --title "The LLM server did not start" --textbox "$TMP/log" 0 0
+	if star "$(conf_get "$LLAMA_CONF" LLAMA_ENGINE)"; then
+		msg "Settings are saved. $(engine_label "$(conf_get "$LLAMA_CONF" LLAMA_ENGINE)") only loads its supported model files
+(the projects' release GGUFs). Typical fixes: smaller context, q4_0 KV
+cache, SSD streaming, or the same profile on llama.cpp." "$(engine_label "$(conf_get "$LLAMA_CONF" LLAMA_ENGINE)")"
+	else
+		msg "Settings are saved. Typical fixes: smaller context, q4_0 KV cache,
+smaller ubatch, a smaller quant of the model, or a larger GTT pool." "llama-server"
+	fi
+}
+
+change_password() {
+	local a b
+	a=$(d --insecure --title "Root password" --passwordbox \
+"New root password (used for SSH, the console and the admin web page):" 0 0) || return 0
+	[ ${#a} -ge 4 ] || { msg "Use at least 4 characters." "Password"; return 0; }
+	b=$(d --insecure --title "Root password" --passwordbox "Repeat the new password:" 0 0) || return 0
+	[ "$a" = "$b" ] || { msg "The passwords did not match." "Password"; return 0; }
+	if printf 'root:%s\n' "$a" | chpasswd -c sha512 >/dev/null 2>&1; then
+		rm -f /etc/moraine/default-password
+		command -v moraine-admin-passwd >/dev/null && moraine-admin-passwd "$a"
+		msg "Root password changed." "Password"
+	else
+		msg "Changing the password failed." "Password"
+	fi
+}
+
+# ============================================================== main ======
+
+main_menu() {
+	local choice pend run boot
+	profile_migrate
+	if [ -e /etc/moraine/default-password ]; then
+		yesno "The root password is still the default (\"moraine\").
+Anyone on your network can log in with it.
+
+Change it now?" "Default password" && change_password
+	fi
+	while :; do
+		pend=
+		[ -n "$NEED_REBOOT" ] && pend="$pend reboot"
+		[ -n "$RESTART_LLAMA" ] && pend="$pend restart-llama"
+		if llama_running; then run="LLM server: RUNNING - stop it and unload the model"
+		else run="LLM server: stopped - start it now"; fi
+		if llama_enabled; then boot="Start LLM server at boot: yes"
+		else boot="Start LLM server at boot: no"; fi
+		choice=$(d --title "Moraine" --cancel-label "Exit" --menu \
+"Configure the GPU and the LLM server. Settings are saved to the normal
+config files and applied at every boot.${pend:+
+
+Pending:$pend  ->  choose \"Apply\"}" 0 0 0 \
+			profile "Model profiles (active: $(profile_active || true))" \
+			mode    "Server mode: $(server_mode)$( [ "$(server_mode)" = swap ] && echo " (llama-swap, all profiles)")" \
+			llama   "LLM server setup (new profile wizard)" \
+			dl      "Download models (Hugging Face search, URL)" \
+			run     "$run" \
+			boot    "$boot" \
+			cu      "GPU compute units (40 CU mode, WGP masking)" \
+			gov     "GPU clocks & voltage (governor)" \
+			mem     "GPU memory pool (GTT)" \
+			bench   "Benchmark current model" \
+			speed   "Drive read-speed test (USB 2.0 vs 3.0)" \
+			monitor "GPU monitor (amdgpu_top: VRAM/GTT, clocks, load)" \
+			status  "Show status" \
+			passwd  "Change root password" \
+			apply   "Apply changes now") || {
+				if [ -n "$pend" ] && yesno "Apply pending changes before exit?
+(Saved settings are applied at next boot either way.)"; then apply_changes; fi
+				return 0; }
+		case $choice in
+		profile) profiles_menu ;;
+		mode)    server_mode_menu ;;
+		llama)   llama_wizard "" new ;;
+		dl)      downloads_menu ;;
+		run)     llama_run_toggle ;;
+		boot)    llama_boot_toggle ;;
+		monitor) gpu_monitor ;;
+		cu)      cu_menu ;;
+		gov)     gov_menu ;;
+		mem)     gtt_menu ;;
+		bench)   benchmark ;;
+		speed)   speed_test ;;
+		status)  status ;;
+		passwd)  change_password ;;
+		apply)   apply_changes ;;
+		esac
+	done
+}
+
+
+# ============================================================== CLI =======
+# Non-interactive commands, used by the admin web page:
+#   moraine-setup cli list | activate NAME | start | stop | boot on|off | state
+#                     | mode single|swap | swap-refresh
+cli_restart() {
+	: > /run/moraine-no-load-progress
+	rc-service llama-server "${1:-restart}" >/dev/null 2>&1
+	rm -f /run/moraine-no-load-progress
+}
+
+cli_main() {
+	case $1 in
+	list)
+		for p in $(profile_list); do
+			( state_load "$(profile_file "$p")"
+			  printf '%s|%s|%s|%s|%s|%s\n' "$p" "$(model_label_bcq "$M_PATH")" "$M_CTX" "$M_KV" \
+				"$( [ "$p" = "$(profile_active)" ] && echo 1 || echo 0 )" "${M_ENGINE:-llama}" )
+		done ;;
+	activate)
+		profile_valid_name "$2" && [ -f "$(profile_file "$2")" ] || { echo "no such profile: $2" >&2; return 1; }
+		state_load "$(profile_file "$2")"
+		[ -r "$M_PATH" ] || { echo "model missing: $M_PATH" >&2; return 1; }
+		if [ "$(server_mode)" = swap ]; then
+			state_save; swap_activate "$2" >/dev/null
+		else
+			state_save; write_llama_conf
+			echo "$2" > "$ACTIVE_FILE"
+			rc-update add llama-server default >/dev/null 2>&1
+			cli_restart restart
+		fi ;;
+	start) cli_restart start ;;
+	stop)  rc-service llama-server stop >/dev/null 2>&1 || moraine-llama-cancel --quiet ;;
+	boot)
+		case $2 in
+			on)  rc-update add llama-server default >/dev/null 2>&1 ;;
+			off) rc-update del llama-server default >/dev/null 2>&1 ;;
+			*) return 64 ;;
+		esac ;;
+	bench)
+		# llama-bench with the active profile's settings; stops the server
+		# while it runs (the model can't be loaded twice), restarts after.
+		state_load
+		[ -r "$M_PATH" ] || { echo "No model configured."; return 1; }
+		local was=
+		llama_running && was=1
+		echo "Benchmark: $(model_label "$M_PATH")  engine $(engine_label)  KV $M_KV$( star || echo "  ubatch $M_UB  flash-attn $M_FA")"
+		echo "CU mode $(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null), $(dmesg | grep -o 'active_cu_number [0-9]*' | tail -n1)"
+		echo "GPU clock range $(gov_get frequency-range min)-$(gov_get frequency-range max) MHz"
+		echo
+		[ -n "$was" ] && { echo "Stopping the LLM server for the run..."; rc-service llama-server stop >/dev/null 2>&1; }
+		if star; then
+			q36_bench
+		else
+			llama-bench -m "$M_PATH" -ngl 999 -fa "$M_FA" -ctk "${M_KV%/*}" -ctv "${M_KV#*/}" \
+				-ub "$M_UB" -p 512 -n 128 -r 2 2>&1 | grep -E '^\||error|failed'
+		fi
+		[ -n "$was" ] && { echo; echo "Restarting the LLM server."; cli_restart start; }
+		return 0 ;;
+	speedtest)
+		local f mb t0 t1 rate drate
+		state_load
+		f=$M_PATH
+		[ -r "$f" ] || f=$(list_models | sort -t"$(printf '\t')" -k2 -n | tail -n1 | cut -f1)
+		[ -r "$f" ] || { echo "No model file found to read."; return 1; }
+		[ -d "$f" ] && f=$(ls -S "$f"/*.safetensors 2>/dev/null | head -n1)
+		[ -f "$f" ] || { echo "No model file found to read."; return 1; }
+		mb=$(model_size_mib "$f"); [ "$mb" -gt 2048 ] && mb=2048
+		echo "Reading $mb MiB of $f"
+		for mode in plain direct; do
+			sync; echo 3 > /proc/sys/vm/drop_caches
+			t0=$(cut -d' ' -f1 /proc/uptime)
+			if [ $mode = plain ]; then dd if="$f" of=/dev/null bs=4M count=$((mb / 4)) 2>/dev/null
+			else dd if="$f" of=/dev/null bs=64M count=$((mb / 64)) iflag=direct 2>/dev/null; fi
+			t1=$(cut -d' ' -f1 /proc/uptime)
+			awk -v m="$mb" -v a="$t0" -v b="$t1" -v k="$mode" 'BEGIN { s = b - a; if (s <= 0) s = 0.01
+				printf "  %-7s reads: %.0f MB/s\n", k, m * 1.048576 / s }'
+		done
+		echo
+		moraine-status 2>/dev/null | sed -n '/== Storage/,/== Services/p' | grep -v '== Services'
+		return 0 ;;
+	state)
+		printf 'mode=%s\nactive=%s\nrunning=%s\nboot=%s\nswap=%s\n' "$(server_mode)" "$(profile_active)" \
+			"$(llama_running && echo yes || echo no)" "$(llama_enabled && echo yes || echo no)" \
+			"$( [ -x "$SWAP_BIN" ] && echo yes || echo no)" ;;
+	mode)
+		local err
+		case $2 in
+		swap)
+			[ -x "$SWAP_BIN" ] || { echo "llama-swap is not installed" >&2; return 1; }
+			err=$(gen_swap_yaml "$(profile_active)") || { echo "$err" >&2; return 1; }
+			echo swap > "$MODE_FILE"
+			write_swap_conf "$(profile_active)" ;;
+		single)
+			echo single > "$MODE_FILE"
+			if [ -n "$(profile_active)" ] && [ -f "$(profile_file "$(profile_active)")" ]; then
+				( state_load "$(profile_file "$(profile_active)")"
+				  model_exists "$M_PATH" && model_meta "$M_PATH"
+				  star && ! star_ok && engine_set llama
+				  write_llama_conf )
+			fi ;;
+		*) return 64 ;;
+		esac
+		llama_running && cli_restart restart
+		return 0 ;;
+	swap-refresh)
+		[ "$(server_mode)" = swap ] || return 0
+		local err
+		err=$(gen_swap_yaml "$(profile_active)") || { echo "$err" >&2; return 1; }
+		write_swap_conf "$(profile_active)" ;;
+	*) echo "usage: moraine-setup cli list|activate NAME|start|stop|boot on|off|bench|speedtest|state|mode single|swap|swap-refresh" >&2; return 64 ;;
+	esac
+}
+
+[ -n "${BC250_SETUP_LIB:-}" ] && return 0
+if [ "$1" = cli ]; then
+	trap 'rm -rf "$TMP"' EXIT
+	[ "$(id -u)" = 0 ] || { echo "moraine-setup: run as root" >&2; exit 1; }
+	shift; profile_migrate; cli_main "$@"; exit $?
+fi
+[ "$(id -u)" = 0 ] || { echo "moraine-setup: run as root" >&2; exit 1; }
+command -v dialog >/dev/null || { echo "moraine-setup: 'dialog' missing (apk add dialog)" >&2; exit 1; }
+main_menu

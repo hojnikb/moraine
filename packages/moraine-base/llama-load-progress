@@ -1,0 +1,299 @@
+#!/bin/sh
+# llama-load-progress — follow the LLM server (llama.cpp or QuarkStar) while
+# it loads a model and show progress until it answers (see llm-ready).
+#
+# Progress = max(bytes read from storage by the process / model size,
+#                llama.cpp's own load counter: the row of 100 dots it prints).
+# The byte counter drives the bar on a cold load (e.g. from a flash drive);
+# the dot counter covers loads served from page cache.
+#
+# usage: llama-load-progress [--gauge|--quiet] [--log-offset BYTES] [--timeout SECONDS]
+#   --quiet: no output, only the state file (for the admin web page)
+#
+# Every mode also writes /run/moraine/load-progress (key=value), which the
+# admin web page polls to show the same progress bar.
+#   default output: a one-line bar on a terminal, periodic lines otherwise
+#   --gauge: dialog --gauge protocol on stdout (used by moraine-setup)
+# exit: 0 ready, 1 server died, 2 timeout, 3 cancelled
+#
+# Cancel: on a terminal (boot console, rc-service from a shell) press D to
+# cancel loading and not start the server at boot. From anywhere else:
+# moraine-llama-cancel (sets /run/moraine/llama-cancelled).
+
+CONF=${LLAMA_CONF:-/etc/conf.d/llama-server}
+LOG=${LLAMA_LOG:-/var/log/llama-server.log}
+MODE=auto
+OFFSET=0
+TIMEOUT=900
+
+while [ $# -gt 0 ]; do
+	case $1 in
+		--gauge) MODE=gauge ;;
+		--quiet) MODE=quiet ;;
+		--log-offset) OFFSET=$2; shift ;;
+		--timeout) TIMEOUT=$2; shift ;;
+		*) echo "usage: $0 [--gauge] [--log-offset N] [--timeout S]" >&2; exit 64 ;;
+	esac
+	shift
+done
+[ "$MODE" = auto ] && { [ -t 1 ] && MODE=tty || MODE=lines; }
+CANCEL=/run/moraine/llama-cancelled
+
+# Keyboard for D. From an interactive shell (rc-service in an SSH or
+# console session) that's the terminal our output goes to. At boot OpenRC
+# runs us on /dev/console (or with no terminal at all), and /dev/console
+# can't be read for keys, so use the first virtual terminal: that's where
+# the physical keyboard types before the login prompt appears.
+KEYDEV= STTY_SAVED=
+if [ "$MODE" = tty ] || [ "$MODE" = lines ]; then
+	out=$(readlink "/proc/$$/fd/1" 2>/dev/null)   # $$: in $(...) fd 1 is a pipe
+	case $out in
+		/dev/pts/*|/dev/tty[0-9]*) KEYDEV=$out ;;
+		*) [ "$(id -u)" = 0 ] && [ -c /dev/tty1 ] && KEYDEV=/dev/tty1 ;;
+	esac
+	if [ -n "$KEYDEV" ] && [ -r "$KEYDEV" ]; then
+		STTY_SAVED=$(stty -g < "$KEYDEV" 2>/dev/null)
+		stty -icanon -echo min 0 time 0 < "$KEYDEV" 2>/dev/null || KEYDEV=
+		# discard anything typed before we started listening
+		[ -n "$KEYDEV" ] && dd bs=64 count=4 < "$KEYDEV" >/dev/null 2>&1
+	else
+		KEYDEV=
+	fi
+fi
+restore_tty() { [ -n "$STTY_SAVED" ] && stty "$STTY_SAVED" < "$KEYDEV" 2>/dev/null; STTY_SAVED=; }
+trap 'restore_tty' EXIT
+trap 'restore_tty; exit 130' INT TERM
+
+key_pressed() {   # non-blocking; prints the key (lowercased) if any
+	[ -n "$KEYDEV" ] || return 1
+	local k
+	k=$(dd bs=1 count=1 < "$KEYDEV" 2>/dev/null)
+	[ -n "$k" ] || return 1
+	printf %s "$k" | tr 'A-Z' 'a-z'
+}
+
+# Busybox `[` prints "sh: out of range" for an empty/non-numeric operand,
+# so every value that ends up in a comparison goes through this.
+num() { case $1 in ''|*[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+conf() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$CONF" 2>/dev/null | tail -n1; }
+MODEL=$(conf LLAMA_MODEL)
+SRVMODE=$(conf LLAMA_MODE)
+ACTIVE=$(conf LLAMA_ACTIVE)
+APIKEY=$(conf LLAMA_API_KEY)
+PORT=$(conf LLAMA_PORT); : "${PORT:=8080}"
+ENGINE=$(conf LLAMA_ENGINE); : "${ENGINE:=llama}"
+case $ENGINE in
+	q36) PROC=q36-server ENGNAME=QuarkStar ;;
+	p36) PROC=p36-server ENGNAME=PreonStar ;;
+	*) PROC=llama-server ENGNAME=llama-server ;;
+esac
+MMPROJ=$(conf LLAMA_ARGS | sed -n 's/.*--mmproj \([^ ]*\).*/\1/p')
+# QuarkStar streams its --vision projector from disk on demand: not read
+# at load time, so it is not part of the progress total.
+
+# Total bytes to read: model (all split shards) + vision projector.
+size_of() {
+	local total=0 f
+	case $1 in
+		*-00001-of-*.gguf) for f in "${1%-00001-of-*.gguf}"-*-of-*.gguf; do
+			total=$((total + $(stat -L -c %s "$f" 2>/dev/null || echo 0))); done ;;
+		?*) total=$(stat -L -c %s "$1" 2>/dev/null || echo 0) ;;
+	esac
+	echo "$total"
+}
+OFFSET=$(num "$OFFSET")
+TIMEOUT=$(num "$TIMEOUT"); [ "$TIMEOUT" -gt 0 ] || TIMEOUT=900
+TOTAL=$(( $(num "$(size_of "$MODEL")") + $(num "$(size_of "$MMPROJ")") ))
+# moraine-setup's estimate of what is actually loaded: Qwen4's n-gram
+# shard and BCQ's n-gram file are read on demand later, not at start.
+MIB=$(num "$(conf LLAMA_MODEL_MIB)")
+[ "$MIB" -gt 0 ] && TOTAL=$((MIB * 1048576))
+[ "$TOTAL" -gt 0 ] || TOTAL=1
+# QuarkStar SSD streaming reads only part of the model at start (the rest,
+# or all of it for Flash Next, is read on demand while generating): no
+# meaningful percentage, just what has been read so far.
+STREAM=
+case $ENGINE in q36|p36) case " $(conf LLAMA_ARGS) " in *" --ssd-streaming "*) STREAM=1 ;; esac ;; esac
+NAME=$(basename "${MODEL:-model}" .gguf)
+
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+
+api() {   # path -> body on stdout
+	if [ -n "$APIKEY" ]; then
+		wget -q -T 2 -O - --header "Authorization: Bearer $APIKEY" "http://127.0.0.1:$PORT$1" 2>/dev/null
+	else
+		wget -q -T 2 -O - "http://127.0.0.1:$PORT$1" 2>/dev/null
+	fi
+}
+
+# Router mode: status of the startup profile as the router reports it
+# (unloaded / loading / loaded / sleeping, "-failed" appended on failure).
+router_status() {
+	api /models | jq -r --arg n "$ACTIVE" \
+		'(.data // [])[] | select(.id == $n) | .status.value + (if .status.failed then "-failed" else "" end)' 2>/dev/null
+}
+
+healthy() {
+	/usr/libexec/moraine/llm-ready 1 || return 1
+	[ "$SRVMODE" = router ] && [ -n "$ACTIVE" ] || return 0
+	case $(router_status) in loaded|sleeping) return 0 ;; esac
+	return 1
+}
+
+router_failed() {
+	[ "$SRVMODE" = router ] && [ -n "$ACTIVE" ] || return 1
+	case $(router_status) in *-failed) return 0 ;; esac
+	return 1
+}
+
+server_pid() {
+	local p
+	for p in $(pidof "$PROC" 2>/dev/null); do echo "$p"; return; done
+}
+
+# Dots on the current (unterminated) progress line of this run's log.
+dots() {
+	[ -r "$LOG" ] || { echo 0; return; }
+	# END always prints, even when this run hasn't logged anything yet
+	tail -c +$((OFFSET + 1)) "$LOG" 2>/dev/null | tail -n 1 |
+		awk '{ n = ($0 ~ /^\.+$/) ? length($0) : 0 } END { print n + 0 }'
+}
+load_done() {   # the dot row finished (newline after 100 dots)
+	tail -c +$((OFFSET + 1)) "$LOG" 2>/dev/null | grep -qE '^\.{100}$'
+}
+last_error() {
+	tail -c +$((OFFSET + 1)) "$LOG" 2>/dev/null |
+		grep -iE 'error|failed|out of memory|unable|cannot' | tail -n 1 | cut -c1-120
+}
+
+STATE=/run/moraine/load-progress
+write_state() {   # pct phase detail done rc
+	mkdir -p /run/moraine
+	{
+		printf 'pct=%s\nphase=%s\ndetail=%s\n' "$1" "$2" "$3"
+		printf 'model=%s\nupdated=%s\ndone=%s\nrc=%s\n' "$NAME" "$(date +%s)" "${4:-0}" "${5:-}"
+	} > "$STATE.$$" && mv -f "$STATE.$$" "$STATE"
+}
+
+draw() {   # pct phase detail
+	LAST_PCT=$1 LAST_PH=$2 LAST_DET=$3
+	write_state "$1" "$2" "$3"
+	case $MODE in
+	gauge)
+		printf 'XXX\n%s\n%s\n\n%s\nXXX\n' "$1" "$2" "$3" ;;
+	tty)
+		local bar
+		bar=$(awk -v p="$1" 'BEGIN { w = 30; f = int(p * w / 100)
+			for (i = 0; i < w; i++) printf (i < f ? "#" : "."); }')
+		printf '\r   [%s] %3s%%  %-44.44s' "$bar" "$1" "$2: $3" ;;
+	lines)
+		if [ $(( $1 / 10 )) != "${LAST_DECILE:--1}" ] || [ "$2" != "$LAST_PHASE" ]; then
+			LAST_DECILE=$(( $1 / 10 )); LAST_PHASE=$2
+			printf '   %3s%%  %s: %s\n' "$1" "$2" "$3"
+		fi ;;
+	esac
+}
+
+finish() {
+	write_state "${LAST_PCT:-0}" "${LAST_PH:-}" "${LAST_DET:-}" 1 "$1"
+	[ "$MODE" = tty ] && printf '\n'
+	restore_tty
+	exit "$1"
+}
+
+cancelled() {
+	mkdir -p "${CANCEL%/*}"; : > "$CANCEL"
+	draw "$pct" "Cancelled" "stopping $ENGNAME, unloading model"
+	finish 3
+}
+
+case $MODE in tty|lines) printf '   Loading %s (%s GiB) with %s\n' "$NAME" "$(gib "$TOTAL")" "$ENGNAME" ;; esac
+[ -n "$KEYDEV" ] && printf '   Press D to cancel loading and not start the LLM server at boot\n'
+
+start=$(date +%s)
+t_prev=$start rb_prev=0 rate=0 nopid=0 pct=0 base_rb=
+while :; do
+	now=$(date +%s)
+	el=$((now - start))
+
+	[ -e "$CANCEL" ] && cancelled
+	case $(key_pressed) in
+		d) mkdir -p /run/moraine; : > /run/moraine/llama-disable; cancelled ;;
+	esac
+
+	if router_failed; then
+		draw "$pct" "Failed" "the router could not load profile $ACTIVE"
+		finish 1
+	fi
+
+	if healthy; then
+		draw 100 "Ready" "http://$(hostname):$PORT/v1 after ${el}s"
+		finish 0
+	fi
+
+	pid=$(server_pid)
+	if [ -z "$pid" ]; then
+		nopid=$((nopid + 1))
+		# supervise-daemon respawns after ~10 s; give it a little longer.
+		if [ $nopid -gt 30 ]; then
+			draw "$pct" "Failed" "$(last_error)"
+			finish 1
+		fi
+		draw "$pct" "Starting" "waiting for $ENGNAME"
+		sleep 0.5
+		continue
+	fi
+	nopid=0
+
+	# all llama-server processes: in router mode the model is read by a
+	# child instance, not by the router itself
+	rb=0
+	for p in $(pidof "$PROC" 2>/dev/null); do
+		rb=$((rb + $(num "$(awk '/^read_bytes:/ { print $2 }' "/proc/$p/io" 2>/dev/null)")))
+	done
+	[ -z "$base_rb" ] && base_rb=$rb
+	rb=$((rb - base_rb))
+
+	if [ $((now - t_prev)) -ge 2 ]; then
+		rate=$(( (rb - rb_prev) / (now - t_prev) ))
+		[ "$rate" -lt 0 ] && rate=0
+		t_prev=$now rb_prev=$rb
+	fi
+
+	p_bytes=$(( rb * 100 / TOTAL ))
+	p_dots=$(num "$(dots)")
+	pct=$p_bytes
+	[ "$p_dots" -gt "$pct" ] && pct=$p_dots
+	[ "$pct" -gt 99 ] && pct=99
+
+	if [ -n "$STREAM" ]; then
+		detail="$(gib "$rb") GiB read so far"
+		[ "$rate" -gt 0 ] && detail="$detail  $((rate / 1048576)) MB/s"
+		draw 0 "Streaming setup" "$detail; the rest is read on demand (${el}s)"
+	elif load_done; then
+		draw 99 "Preparing" "allocating KV cache, warming up (${el}s)"
+	elif [ "$ENGINE" != llama ] && [ "$rb" -ge $((TOTAL * 98 / 100)) ]; then
+		draw 99 "Preparing" "uploading to the GPU, allocating context (${el}s)"
+	elif [ "$rb" -gt 0 ] || [ "$p_dots" -gt 0 ]; then
+		if [ "$rb" -gt $((TOTAL / 100)) ]; then
+			detail="$(gib "$rb")/$(gib "$TOTAL") GiB"
+		else
+			detail="$(gib "$TOTAL") GiB, from page cache"
+		fi
+		if [ "$rate" -gt 0 ]; then
+			left=$(( (TOTAL - rb) / rate ))
+			[ "$left" -lt 0 ] && left=0
+			detail="$detail  $((rate / 1048576)) MB/s  ~${left}s left"
+		fi
+		draw "$pct" "Reading model" "$detail"
+	else
+		draw 0 "Starting" "initialising Vulkan (${el}s)"
+	fi
+
+	if [ "$el" -ge "$TIMEOUT" ]; then
+		draw "$pct" "Timeout" "still loading after ${el}s"
+		finish 2
+	fi
+	sleep 0.5
+done

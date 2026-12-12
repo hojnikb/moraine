@@ -1,0 +1,31 @@
+#!/bin/sh
+# Starts the configured inference engine (first argument) with a high OOM
+# score: if a model is too big for the board, the kernel kills the server
+# first instead of sshd or other system processes, so the box stays
+# reachable.
+#   llama-run llama ARGS...   -> llama-server (llama.cpp)
+#   llama-run q36 ARGS...     -> q36-server (QuarkStar)
+#   llama-run p36 ARGS...     -> p36-server (PreonStar)
+#   llama-run swap ARGS...    -> llama-swap (server mode "swap"); it starts
+#                                the engines through llama-run again
+echo 800 > /proc/self/oom_score_adj 2>/dev/null
+engine=$1; shift
+case $engine in
+q36)
+	# QuarkStar loads its SPIR-V kernels relative to the working directory.
+	cd /usr/share/quarkstar || exit 1
+	exec /usr/bin/q36-server "$@" ;;
+p36)
+	# PreonStar finds its kernels through P36_SHADER_DIR; its state
+	# (~/.p36) stays apart from QuarkStar's (~/.q36).
+	cd /usr/share/preonstar || exit 1
+	export P36_SHADER_DIR=/usr/share/preonstar
+	exec /usr/bin/p36-server "$@" ;;
+swap)
+	# llama-swap itself is small; the engines it starts set their own
+	# score (llama-run again). Keep it below them.
+	echo 300 > /proc/self/oom_score_adj 2>/dev/null
+	exec /usr/bin/llama-swap "$@" ;;
+*)
+	exec /usr/bin/llama-server "$@" ;;
+esac

@@ -1,0 +1,72 @@
+# Moraine appliance glue (BC-250 LLM inference): GTT sizing, first-boot
+# root growth, UKI generation + kernel hook, module blacklist, status tool.
+pkgname=moraine-base
+pkgver=1.9
+pkgrel=1
+pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
+url="https://example.invalid/moraine"
+arch="noarch"
+license="MIT"
+# takes over /etc/init.d/llama-server from llama-cpp-vulkan; successor of bc250-base
+replaces="llama-cpp-vulkan bc250-base"
+depends="
+	e2fsprogs-extra
+	efi-mkuki
+	kernel-hooks
+	kmod
+	mkinitfs
+	partx
+	sfdisk
+	systemd-efistub
+	"
+options="!check"
+source="
+	moraine-gtt.initd
+	moraine-gtt.confd
+	moraine-growroot.initd
+	moraine-diskid.initd
+	moraine-espimport.initd
+	moraine-issue.initd
+	moraine-quips.txt
+	moraine-insults.txt
+	moraine-login
+	moraine-mkissue
+	udhcpc-hook
+	moraine-mkuki
+	moraine-status
+	llama-load-progress
+	llama-server.initd
+	llama-run
+	llm-ready
+	moraine-llama-cancel
+	50-moraine-uki.hook
+	moraine-blacklist.conf
+	90-moraine.sysctl
+	"
+
+package() {
+	install -Dm755 "$srcdir"/moraine-gtt.initd "$pkgdir"/etc/init.d/moraine-gtt
+	install -Dm644 "$srcdir"/moraine-gtt.confd "$pkgdir"/etc/conf.d/moraine-gtt
+	install -Dm755 "$srcdir"/moraine-growroot.initd "$pkgdir"/etc/init.d/moraine-growroot
+	install -Dm755 "$srcdir"/moraine-diskid.initd "$pkgdir"/etc/init.d/moraine-diskid
+	install -Dm755 "$srcdir"/moraine-espimport.initd "$pkgdir"/etc/init.d/moraine-espimport
+	install -Dm755 "$srcdir"/moraine-issue.initd "$pkgdir"/etc/init.d/moraine-issue
+	install -Dm644 "$srcdir"/moraine-quips.txt "$pkgdir"/usr/share/moraine/quips.txt
+	install -Dm644 "$srcdir"/moraine-insults.txt "$pkgdir"/usr/share/moraine/insults.txt
+	install -Dm755 "$srcdir"/moraine-login "$pkgdir"/usr/sbin/moraine-login
+	install -Dm755 "$srcdir"/moraine-mkissue "$pkgdir"/usr/libexec/moraine/moraine-mkissue
+	install -Dm755 "$srcdir"/udhcpc-hook "$pkgdir"/etc/udhcpc/post-bound/moraine-issue
+	install -Dm755 "$srcdir"/udhcpc-hook "$pkgdir"/etc/udhcpc/post-renew/moraine-issue
+	install -Dm755 "$srcdir"/moraine-mkuki "$pkgdir"/usr/sbin/moraine-mkuki
+	install -Dm755 "$srcdir"/moraine-status "$pkgdir"/usr/bin/moraine-status
+	install -Dm755 "$srcdir"/llama-load-progress "$pkgdir"/usr/libexec/moraine/llama-load-progress
+	install -Dm755 "$srcdir"/llama-server.initd "$pkgdir"/etc/init.d/llama-server
+	install -Dm755 "$srcdir"/llm-ready "$pkgdir"/usr/libexec/moraine/llm-ready
+	install -Dm755 "$srcdir"/llama-run "$pkgdir"/usr/libexec/moraine/llama-run
+	install -Dm755 "$srcdir"/moraine-llama-cancel "$pkgdir"/usr/sbin/moraine-llama-cancel
+	install -Dm755 "$srcdir"/50-moraine-uki.hook "$pkgdir"/etc/kernel-hooks.d/50-moraine-uki.hook
+	install -Dm644 "$srcdir"/moraine-blacklist.conf "$pkgdir"/etc/modprobe.d/moraine-blacklist.conf
+	install -Dm644 "$srcdir"/90-moraine.sysctl "$pkgdir"/etc/sysctl.d/90-moraine.conf
+}
+
+sha512sums=""

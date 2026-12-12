@@ -1,0 +1,4 @@
+#!/bin/sh
+# Never let the OOM killer pick the thing holding the GPU clocks/voltage.
+echo -1000 > /proc/self/oom_score_adj 2>/dev/null
+exec /usr/bin/cyan-skillfish-governor-smu "$@"

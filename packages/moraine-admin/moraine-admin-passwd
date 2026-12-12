@@ -1,0 +1,14 @@
+#!/bin/sh
+# moraine-admin-passwd PASSWORD — set the admin web page password (user
+# "root"), kept in sync with the root password by moraine-setup and the
+# boot-partition import. Stored as an MD5-crypt hash for busybox httpd.
+[ -n "$1" ] || { echo "usage: $0 PASSWORD" >&2; exit 64; }
+umask 077
+mkdir -p /etc/moraine
+{
+	echo "# Written by moraine-admin-passwd. Basic auth for the admin page."
+	echo "/:root:$(httpd -m "$1")"
+} > /etc/moraine/httpd.conf.new && mv -f /etc/moraine/httpd.conf.new /etc/moraine/httpd.conf
+# a running httpd rereads its config on SIGHUP
+pkill -HUP -x httpd 2>/dev/null
+exit 0

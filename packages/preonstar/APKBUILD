@@ -1,0 +1,54 @@
+# PreonStar (p36): a fork of QuarkStar (q36) tuned on the BC-250 for
+# Qwen3.6-35B-A3B finetunes (Sage, Axion), dense Qwen3.8-27B (Swift) and
+# Inkling 2 Mini (inkling2_loop). Moraine runs it as a third engine behind
+# the same service as llama.cpp and QuarkStar (moraine-base: llama-run,
+# LLAMA_ENGINE=p36).
+#
+# Its binaries are p36-*, its shaders live in /usr/share/preonstar and its
+# state directories are ~/.p36, so it installs side by side with quarkstar.
+#
+# Pinned to a commit: the project changes daily. Bumping: set _commit and
+# _date, put a `git archive --prefix=PreonStar-$_commit/` tarball in the
+# builder's distfiles (or let abuild fetch it), and reset sha512sums.
+_commit=bd086b7b07c3bd2d85ce70e17c7e9a9cd5cc4fd2
+_date=20261211
+
+pkgname=preonstar
+pkgver=0_git$_date
+pkgrel=0
+pkgdesc="PreonStar (p36) inference server for Qwen3.6/3.8 and Inkling 2 Mini, Vulkan, BC-250 tuned"
+url="https://github.com/Trecto34/PreonStar"
+arch="x86_64"
+license="MIT"
+depends="vulkan-loader"
+makedepends="glslang linux-headers vulkan-headers vulkan-loader-dev"
+options="!check"
+source="$pkgname-$_commit.tar.gz::https://github.com/Trecto34/PreonStar/archive/$_commit.tar.gz"
+builddir="$srcdir/PreonStar-$_commit"
+
+build() {
+	# Same musl thread-stack fix as quarkstar: PreonStar is a q36 fork and
+	# keeps large buffers on worker-thread stacks.
+	# moraine-w32: the wave32 SPIR-V set (vulkan_w32/), which p36 prefers
+	# when the device reports subgroupSize 32; upstream builds it with "all".
+	printf 'moraine-w32: $(VULKAN_W32_SHADERS)\n' > moraine.mk
+	make -f Makefile -f moraine.mk -j${JOBS:-2} p36-server p36-bench moraine-w32 \
+		NATIVE_CPU_FLAG="-march=znver2 -mtune=znver2" \
+		LDLIBS="-lm -pthread -Wl,-z,stack-size=2097152"
+}
+
+package() {
+	install -Dm755 p36-server "$pkgdir"/usr/bin/p36-server
+	install -Dm755 p36-bench "$pkgdir"/usr/bin/p36-bench
+	# p36 looks for vulkan/*.spv (and vulkan_w32/*.spv) under
+	# $P36_SHADER_DIR, then next to the binary, then in the working
+	# directory. llama-run sets P36_SHADER_DIR and changes into
+	# /usr/share/preonstar.
+	install -d "$pkgdir"/usr/share/preonstar/vulkan "$pkgdir"/usr/share/preonstar/vulkan_w32
+	install -m644 vulkan/*.spv "$pkgdir"/usr/share/preonstar/vulkan/
+	install -m644 vulkan_w32/*.spv "$pkgdir"/usr/share/preonstar/vulkan_w32/
+	install -Dm644 tests/long_context_story_prompt.txt "$pkgdir"/usr/share/preonstar/bench-prompt.txt
+	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+}
+
+sha512sums=""

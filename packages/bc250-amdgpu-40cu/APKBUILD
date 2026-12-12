@@ -1,0 +1,109 @@
+# amdgpu.ko rebuilt from the matching kernel.org source with the BC-250
+# 40 CU unlock patch, installed to /lib/modules/<kver>/updates/.
+#
+# The exact linux-lts pin in depends= is deliberate: apk will refuse to
+# upgrade the kernel until this package is rebuilt for the new version,
+# so the box can never boot a kernel without its patched amdgpu.
+#
+# Bumping: set _kver/_krel to what `apk search -e -v linux-lts` shows and
+# run ./build.sh packages (it refreshes checksums).
+
+_kflavor=lts
+_kver=7.3.8
+_krel=0
+_patchcommit=ae7c30c78e253a5e2c6af0e9c090f807b825191c
+
+pkgname=bc250-amdgpu-40cu
+pkgver=$_kver
+pkgrel=0
+pkgdesc="amdgpu module with BC-250 40 CU unlock (bc250_cc_write_mode) for linux-$_kflavor"
+url="https://github.com/duggasco/bc250-40cu-unlock"
+arch="x86_64"
+license="GPL-2.0-only"
+depends="linux-$_kflavor=$_kver-r$_krel kmod"
+makedepends="
+	linux-$_kflavor-dev=$_kver-r$_krel
+	bash
+	bc
+	elfutils-dev
+	linux-headers
+	findutils
+	flex
+	bison
+	perl
+	gzip
+	xz
+	"
+install="$pkgname.post-install $pkgname.post-upgrade $pkgname.post-deinstall"
+options="!strip !check"
+source="https://cdn.kernel.org/pub/linux/kernel/v${_kver%%.*}.x/linux-$_kver.tar.xz
+	bc250-40cu-amdgpu-$_patchcommit.patch::https://raw.githubusercontent.com/duggasco/bc250-40cu-unlock/$_patchcommit/patch/bc250-40cu-amdgpu.patch
+	bc250-40cu.modprobe.conf
+	"
+builddir="$srcdir/linux-$_kver"
+
+_kname="$_kver-$_krel-$_kflavor"
+_kdir="/usr/src/linux-headers-$_kname"
+_amdgpu="drivers/gpu/drm/amd/amdgpu"
+
+# The full kernel tree is ~1.5 GB unpacked; only drivers/gpu/drm/amd is
+# needed, plus tools/ to build objtool (see build()).
+unpack() {
+	mkdir -p "$srcdir"
+	msg "Extracting drivers/gpu/drm/amd and tools from linux-$_kver.tar.xz"
+	tar -C "$srcdir" -xJf "$SRCDEST/linux-$_kver.tar.xz" \
+		"linux-$_kver/drivers/gpu/drm/amd" "linux-$_kver/tools"
+}
+
+prepare() {
+	cd "$builddir"
+	patch -p1 -N < "$srcdir/bc250-40cu-amdgpu-$_patchcommit.patch"
+	grep -q bc250_cc_write_mode "$_amdgpu/gfx_v10_0.c" \
+		|| die "40 CU patch did not apply"
+	[ -d "$_kdir" ] || die "kernel headers $_kdir missing"
+}
+
+build() {
+	cd "$builddir"
+	# objtool from the headers package gives its signal handler a
+	# SIGSTKSZ-sized stack: 8 KiB with musl. CPUs with AMX need more for a
+	# signal frame (AT_MINSIGSTKSZ ~12 KiB), so on such a build host every
+	# objtool run fails with "sigaltstack failed: Out of memory". Build
+	# objtool from the same kernel source with a 64 KiB stack and use it.
+	sed -i 's/malloc(SIGSTKSZ)/malloc(64 * 1024)/; s/ss_size = SIGSTKSZ;/ss_size = 64 * 1024;/' tools/objtool/signal.c
+	grep -q 'ss_size = 64 \* 1024' tools/objtool/signal.c || die "objtool signal stack patch did not apply"
+	make -C tools/objtool -j"${JOBS:-$(nproc)}" >/dev/null
+
+	# Tracepoint headers are included as "../../drivers/gpu/drm/amd/..."
+	# relative to include/trace. Out of tree that resolves inside the
+	# headers package, where the amd sources don't exist; give the compiler
+	# an include/trace dir in *our* tree so the relative path lands here.
+	mkdir -p "$builddir/include/trace"
+	make -C "$_kdir" M="$builddir/$_amdgpu" \
+		KCFLAGS="-I$builddir/include/trace" \
+		objtool="$builddir/tools/objtool/objtool" \
+		-j"${JOBS:-$(nproc)}" modules
+}
+
+package() {
+	cd "$builddir"
+	local kd="$pkgdir/lib/modules/$_kname"
+
+	install -Dm644 "$_amdgpu/amdgpu.ko" "$kd/updates/amdgpu.ko"
+	strip --strip-debug "$kd/updates/amdgpu.ko"
+	gzip -9n "$kd/updates/amdgpu.ko"     # same as the stock modules (.ko.gz)
+
+	# Make depmod prefer our copy over kernel/drivers/.../amdgpu.ko*
+	mkdir -p "$pkgdir/etc/depmod.d"
+	echo "override amdgpu $_kname updates" \
+		> "$pkgdir/etc/depmod.d/bc250-amdgpu-$_kname.conf"
+
+	install -Dm644 "$srcdir/bc250-40cu.modprobe.conf" \
+		"$pkgdir/etc/modprobe.d/bc250-40cu.conf"
+}
+
+sha512sums="
+0cd5712702e22cd123864b41c585f70f20ad02c3439b0a35fb29097b8b54e9426f8431ce254ffefcf6a67f0a82c4916267dac587fca595d0c5675017cd271f4d  linux-7.3.8.tar.xz
+d7f18a47b0e94df2552de27955a1927a1a2590db4ea9eff5551a7c2331dc4ef0b03f2723015c2c842a09aa847a3040351b7e1ecde7cc5ad7045665f0cd4ec7de  bc250-40cu-amdgpu-ae7c30c78e253a5e2c6af0e9c090f807b825191c.patch
+3da45ffad2fa6e20d5bee5abe878cdb4aad19bb431b2332cd486a21e9730c5240e7b98697d1b622aff16533dd833a0dd46fea5cfbe02cd823f3d19a2d85c673f  bc250-40cu.modprobe.conf
+"

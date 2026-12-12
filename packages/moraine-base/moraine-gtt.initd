@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# Compute ttm.pages_limit from installed RAM and drop it into /run/modprobe.d
+# before mdev/hwdrivers coldplug loads amdgpu (and with it ttm).
+
+description="Size the TTM/GTT pool from installed RAM"
+
+depend() {
+	before mdev hwdrivers modules udev
+	keyword -docker -lxc -vserver
+}
+
+start() {
+	local total_mb pool_mb pages
+	total_mb=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo)
+
+	if [ -n "$GTT_MB" ]; then
+		pool_mb=$GTT_MB
+	else
+		pool_mb=$((total_mb - ${GTT_RESERVE_MB:-1024}))
+	fi
+	if [ "$pool_mb" -lt 512 ]; then
+		ewarn "computed GTT of ${pool_mb} MiB is too small; leaving kernel defaults"
+		return 0
+	fi
+
+	pages=$((pool_mb * 256))   # 4 KiB pages
+	mkdir -p /run/modprobe.d
+	printf 'options ttm pages_limit=%s page_pool_size=%s\n' "$pages" "$pages" \
+		> /run/modprobe.d/moraine-ttm.conf
+
+	if grep -q '^ttm ' /proc/modules; then
+		ewarn "ttm already loaded; GTT limit takes effect next boot"
+	fi
+	einfo "GTT pool: ${pool_mb} MiB of ${total_mb} MiB (ttm.pages_limit=$pages)"
+	return 0
+}

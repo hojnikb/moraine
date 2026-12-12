@@ -1,0 +1,32 @@
+#!/sbin/openrc-run
+
+name="cyan-skillfish-governor-smu"
+description="Cyan Skillfish (BC-250) GPU governor (SMU)"
+
+supervisor=supervise-daemon
+command="/usr/libexec/cyan-skillfish-governor-smu/run"
+command_args="$GOVERNOR_OPTS ${GOVERNOR_CONFIG:-/etc/cyan-skillfish-governor-smu/config.toml}"
+respawn_delay=5
+respawn_max=0
+output_log="/var/log/cyan-skillfish-governor-smu.log"
+error_log="/var/log/cyan-skillfish-governor-smu.log"
+
+depend() {
+	need localmount
+	after modules hwdrivers mdev
+	before llama-server
+}
+
+start_pre() {
+	local i=0
+	# amdgpu is loaded by hwdrivers/mdev; wait for its render node.
+	while ! ls /dev/dri/renderD* >/dev/null 2>&1; do
+		i=$((i + 1))
+		if [ $i -gt 30 ]; then
+			eerror "no /dev/dri/renderD* after 30s (amdgpu not loaded?)"
+			return 1
+		fi
+		sleep 1
+	done
+	return 0
+}

@@ -1,0 +1,11 @@
+# build output and the builder chroot
+work/
+.build-run.sh
+*.img
+*.img.xz
+# local settings and secrets
+config.local
+authorized_keys
+root-password
+# notes for AI coding assistants are kept out of the repository
+CLAUDE.md

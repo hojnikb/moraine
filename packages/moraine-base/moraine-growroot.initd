@@ -1,0 +1,38 @@
+#!/sbin/openrc-run
+# One-shot: grow the root partition and filesystem to fill the disk the
+# image was written to. Leaves a marker so it only ever runs once.
+
+description="Grow root partition to fill the disk (first boot)"
+
+MARKER=/var/lib/moraine/growroot.done
+
+depend() {
+	need localmount
+	after moraine-diskid
+	before llama-server
+}
+
+start() {
+	[ -e "$MARKER" ] && return 0
+
+	local part name disk num
+	# the mounted root, not "a partition labelled moraine-root": with two
+	# Moraine disks in the box that could be the other one
+	part=$(awk '$2 == "/" && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	[ -b "$part" ] || part=$(findfs "$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)" 2>/dev/null)
+	[ -b "$part" ] || { ewarn "root device not found; skipping"; return 0; }
+	part=$(readlink -f "$part")
+	name=${part##*/}
+	num=$(cat /sys/class/block/"$name"/partition 2>/dev/null) || return 0
+	disk=/dev/$(basename "$(readlink -f /sys/class/block/"$name"/..)")
+
+	ebegin "Growing $part to fill $disk"
+	# Move the backup GPT header to the real end of the disk, then extend
+	# the partition, tell the kernel, and grow ext4 online.
+	sfdisk --relocate gpt-bak-std "$disk" >/dev/null 2>&1
+	echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$num" "$disk" >/dev/null 2>&1
+	partx -u -n "$num" "$disk" && resize2fs "$part" >/dev/null 2>&1
+	eend $? || return 0
+
+	mkdir -p "${MARKER%/*}" && : > "$MARKER"
+}

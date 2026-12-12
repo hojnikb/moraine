@@ -1,0 +1,4 @@
+#!/bin/sh
+# udhcpc post-bound/post-renew hook: put the new IP on the login prompt.
+[ -x /usr/libexec/moraine/moraine-mkissue ] && /usr/libexec/moraine/moraine-mkissue
+exit 0

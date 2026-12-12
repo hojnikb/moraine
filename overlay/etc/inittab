@@ -1,0 +1,10 @@
+# /etc/inittab — one console getty only; each extra getty is ~1 MB RSS.
+::sysinit:/sbin/openrc sysinit
+::sysinit:/sbin/openrc boot
+::wait:/sbin/openrc default
+
+# moraine-login: normal login, plus an insult for every wrong password
+tty1::respawn:/sbin/getty -l /usr/sbin/moraine-login 38400 tty1
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/sbin/openrc shutdown

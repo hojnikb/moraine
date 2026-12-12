@@ -1,0 +1,6 @@
+auto lo
+iface lo inet loopback
+
+# Onboard RTL8168H (r8169). No udev, so it keeps the kernel name eth0.
+auto eth0
+iface eth0 inet dhcp

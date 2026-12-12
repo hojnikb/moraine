@@ -1,0 +1,44 @@
+# Adaptive GPU clock/voltage governor for Cyan Skillfish (BC-250), SMU branch.
+_commit=34cea69cdf617d1ad05edc71c4c61df501a13c8e
+
+pkgname=cyan-skillfish-governor-smu
+pkgver=0.4.0_git20261104
+pkgrel=0
+pkgdesc="Adaptive GPU governor for AMD Cyan Skillfish (BC-250) using the SMU mailbox"
+url="https://github.com/filippor/cyan-skillfish-governor/tree/smu"
+arch="x86_64"
+license="MIT"
+makedepends="cargo libdrm-dev"
+options="net !check"
+source="$pkgname-$_commit.tar.gz::https://github.com/filippor/cyan-skillfish-governor/archive/$_commit.tar.gz
+	$pkgname.initd
+	$pkgname.confd
+	$pkgname.run
+	config.toml
+	start-at-configured-max.patch
+	"
+builddir="$srcdir/cyan-skillfish-governor-$_commit"
+
+export CARGO_HOME="$srcdir/cargo"
+export CARGO_PROFILE_RELEASE_LTO=true
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+export CARGO_PROFILE_RELEASE_PANIC=abort
+
+prepare() {
+	default_prepare
+	cargo fetch --locked
+}
+
+build() {
+	CYAN_SKILLFISH_GOVERNOR_VERSION="$pkgver" cargo build --release --frozen
+}
+
+package() {
+	install -Dm755 target/release/$pkgname "$pkgdir"/usr/bin/$pkgname
+	install -Dm755 "$srcdir"/$pkgname.run "$pkgdir"/usr/libexec/$pkgname/run
+	install -Dm755 "$srcdir"/$pkgname.initd "$pkgdir"/etc/init.d/$pkgname
+	install -Dm644 "$srcdir"/$pkgname.confd "$pkgdir"/etc/conf.d/$pkgname
+	install -Dm644 "$srcdir"/config.toml "$pkgdir"/etc/$pkgname/config.toml
+}
+
+sha512sums=""

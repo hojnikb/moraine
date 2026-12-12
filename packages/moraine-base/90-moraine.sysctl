@@ -1,0 +1,9 @@
+# Appliance: reboot 10 s after a kernel panic instead of hanging.
+kernel.panic = 10
+
+# Keep kernel messages off the console (e.g. this board's per-core
+# "RDSEED is not reliable on this platform" emergency notices). Only
+# level-0 emergencies reach the screen; everything is still in dmesg.
+# During early boot the same is done by "loglevel=0" on the kernel
+# command line.
+kernel.printk = 1 4 1 1

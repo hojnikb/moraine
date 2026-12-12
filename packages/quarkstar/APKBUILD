@@ -1,0 +1,45 @@
+# QuarkStar (q36): a small native inference engine for Qwen3.6-35B-A3B and
+# Qwen3.8-27B with a Vulkan fast path tuned on the BC-250. Moraine runs it as
+# an alternative engine behind the same service as llama.cpp (see
+# moraine-base: llama-server.initd / llama-run, LLAMA_ENGINE=q36).
+#
+# Pinned to a commit: the project changes daily. Bumping: set _commit,
+# create the source tarball (git archive, prefix q36-$_commit/) or let abuild
+# fetch it, and reset sha512sums.
+_commit=dc61b6e2d637cf9d299949ece1254832a90d21c3
+_date=20261211
+
+pkgname=quarkstar
+pkgver=0_git$_date
+pkgrel=0
+pkgdesc="QuarkStar (q36) inference server for Qwen3.6/3.8, Flash Next and Inkling 2 Mini, Vulkan, BC-250 tuned"
+url="https://github.com/Ninnix/q36"
+arch="x86_64"
+license="MIT"
+depends="vulkan-loader"
+makedepends="glslang linux-headers vulkan-headers vulkan-loader-dev"
+options="!check"
+source="$pkgname-$_commit.tar.gz::https://github.com/Ninnix/q36/archive/$_commit.tar.gz"
+builddir="$srcdir/q36-$_commit"
+
+build() {
+	# musl gives new threads a 128 KiB stack; q36 keeps ~112 KiB buffers on
+	# the stack of its worker threads (disk KV checkpoints) and would crash.
+	# musl honours PT_GNU_STACK as the default thread stack size.
+	make -j${JOBS:-2} q36-server q36-bench \
+		NATIVE_CPU_FLAG="-march=znver2 -mtune=znver2" \
+		LDLIBS="-lm -pthread -Wl,-z,stack-size=2097152"
+}
+
+package() {
+	install -Dm755 q36-server "$pkgdir"/usr/bin/q36-server
+	install -Dm755 q36-bench "$pkgdir"/usr/bin/q36-bench
+	# SPIR-V kernels are loaded relative to the working directory at runtime
+	# (llama-run changes into /usr/share/quarkstar first).
+	install -d "$pkgdir"/usr/share/quarkstar/vulkan
+	install -m644 vulkan/*.spv "$pkgdir"/usr/share/quarkstar/vulkan/
+	install -Dm644 tests/long_context_story_prompt.txt "$pkgdir"/usr/share/quarkstar/bench-prompt.txt
+	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+}
+
+sha512sums=""

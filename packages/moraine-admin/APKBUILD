@@ -1,0 +1,32 @@
+# Moraine admin web page: status, profiles, start/stop, mode, reboot.
+# busybox httpd + shell CGI; idles at a few hundred KB of RAM.
+pkgname=moraine-admin
+pkgver=1.8
+pkgrel=1
+pkgdesc="Moraine admin web page (busybox httpd + CGI)"
+url="https://example.invalid/moraine"
+arch="noarch"
+license="MIT"
+depends="busybox-extras jq ssl_client moraine-base moraine-setup"
+options="!check"
+source="
+	moraine-admin.initd
+	moraine-admin.confd
+	moraine-admin-passwd
+	index.html
+	admin.cgi
+	"
+
+prepare() {
+	default_prepare
+}
+
+package() {
+	install -Dm755 "$srcdir"/moraine-admin.initd "$pkgdir"/etc/init.d/moraine-admin
+	install -Dm644 "$srcdir"/moraine-admin.confd "$pkgdir"/etc/conf.d/moraine-admin
+	install -Dm755 "$srcdir"/moraine-admin-passwd "$pkgdir"/usr/sbin/moraine-admin-passwd
+	install -Dm644 "$srcdir"/index.html "$pkgdir"/usr/share/moraine/www/index.html
+	install -Dm755 "$srcdir"/admin.cgi "$pkgdir"/usr/share/moraine/www/cgi-bin/admin
+}
+
+sha512sums=""

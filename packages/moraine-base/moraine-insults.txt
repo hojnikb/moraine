@@ -1,0 +1,16 @@
+# One per line; moraine-login picks one after each wrong password.
+Wrong password. The GPU has 16 GB of memory and still can't remember it for you.
+That password was less correct than a 1B model doing arithmetic.
+Access denied. Even the RDSEED instruction is more reliable than your typing.
+Incorrect. Have you tried turning your brain off and on again?
+Nope. This board mined crypto for years and it still found that less random than your guesses.
+Wrong. The fans are spinning up out of second-hand embarrassment.
+Password rejected. Hallucinating credentials is the model's job, not yours.
+That's not it. Temperature too high? Try again with less randomness.
+Denied. Your password has been added to the training data for "things that don't work".
+Incorrect. At this rate, loading a 70B model from a USB 2.0 stick will finish first.
+Wrong password. Somewhere, a sticky note is laughing at you.
+No. The login prompt is fixed at 1500 MHz and has plenty of time to wait for you.
+Access denied. 24 compute units and none of them can guess what you meant.
+Try again. Caps Lock is a feature, not a lifestyle.
+Wrong. Even busybox is judging you, and busybox is also everything else.
