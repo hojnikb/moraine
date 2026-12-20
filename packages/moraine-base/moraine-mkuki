@@ -47,5 +47,14 @@ tmp="$OUT.new"
 # shellcheck disable=SC2086
 efi-mkuki -c "$CMDLINE" -k "$KREL" -o "$tmp" "$VMLINUZ" $ucode "$INITRD"
 mv -f "$tmp" "$OUT"
+# 0.9 layout: the running slot keeps its own copy (EFI/moraine/slot-X.efi,
+# what moraine-update boots); the default boot file follows the slot.
+if [ "$OUT" = /boot/efi/EFI/BOOT/BOOTX64.EFI ] && [ -d /boot/efi/EFI/moraine ]; then
+	root=$(awk '$2 == "/" && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	root=$(readlink -f "$root" 2>/dev/null || true)
+	disk=/dev/$(basename "$(readlink -f /sys/class/block/"$(basename "$root")"/..)")
+	slot=$(sfdisk -J "$disk" 2>/dev/null | jq -r --arg d "$root" '.partitiontable.partitions[] | select(.node == $d) | .name' 2>/dev/null || true)
+	case $slot in moraine-a|moraine-b) cp "$OUT" "/boot/efi/EFI/moraine/slot-${slot#moraine-}.efi" ;; esac
+fi
 sync
 echo "moraine-mkuki: wrote $OUT ($KREL)"

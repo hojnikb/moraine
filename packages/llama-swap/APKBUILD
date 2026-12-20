@@ -11,7 +11,7 @@
 # the release with -trimpath from the tagged source. Bumping: set pkgver,
 # reset sha512sums.
 pkgname=llama-swap
-pkgver=281
+pkgver=285
 pkgrel=0
 pkgdesc="Model swapping proxy for OpenAI/Anthropic-compatible servers (upstream release binary)"
 url="https://github.com/mostlygeek/llama-swap"
@@ -27,5 +27,5 @@ package() {
 }
 
 sha512sums="
-e50065c3049586af268308ae5bb11e669c12accc00411d75eef92826d36a9ff1eba1fcc4df1cb6c58804662ce7d4a9435d0a1a239e312166d3f57fd2c25b33ef  llama-swap-281.tar.gz
+446573be592d3562b93d9727a3d0e97cf73cdf7ba816677550f21cffa6c536c4b36158f5539c9efced02f1d81af0a1de7187f8055415d24906c2aa527ed09c99  llama-swap-285.tar.gz
 "

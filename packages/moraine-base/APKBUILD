@@ -1,10 +1,11 @@
 # Moraine appliance glue (BC-250 LLM inference): GTT sizing, first-boot
-# root growth, UKI generation + kernel hook, module blacklist, status tool.
+# disk layout (data partition, second system slot), A/B system updates
+# (moraine-update), UKI generation + kernel hook, module blacklist, status tool.
 pkgname=moraine-base
-pkgver=1.9
-pkgrel=1
+pkgver=2.0
+pkgrel=0
 pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
-url="https://example.invalid/moraine"
+url="https://github.com/hojnikb/moraine"
 arch="noarch"
 license="MIT"
 # takes over /etc/init.d/llama-server from llama-cpp-vulkan; successor of bc250-base
@@ -12,6 +13,9 @@ replaces="llama-cpp-vulkan bc250-base"
 depends="
 	e2fsprogs-extra
 	efi-mkuki
+	efibootmgr
+	jq
+	openssl
 	kernel-hooks
 	kmod
 	mkinitfs
@@ -26,6 +30,9 @@ source="
 	moraine-growroot.initd
 	moraine-diskid.initd
 	moraine-espimport.initd
+	moraine-data.initd
+	moraine-update-boot.initd
+	moraine-update
 	moraine-issue.initd
 	moraine-quips.txt
 	moraine-insults.txt
@@ -50,6 +57,9 @@ package() {
 	install -Dm755 "$srcdir"/moraine-growroot.initd "$pkgdir"/etc/init.d/moraine-growroot
 	install -Dm755 "$srcdir"/moraine-diskid.initd "$pkgdir"/etc/init.d/moraine-diskid
 	install -Dm755 "$srcdir"/moraine-espimport.initd "$pkgdir"/etc/init.d/moraine-espimport
+	install -Dm755 "$srcdir"/moraine-data.initd "$pkgdir"/etc/init.d/moraine-data
+	install -Dm755 "$srcdir"/moraine-update-boot.initd "$pkgdir"/etc/init.d/moraine-update-boot
+	install -Dm755 "$srcdir"/moraine-update "$pkgdir"/usr/sbin/moraine-update
 	install -Dm755 "$srcdir"/moraine-issue.initd "$pkgdir"/etc/init.d/moraine-issue
 	install -Dm644 "$srcdir"/moraine-quips.txt "$pkgdir"/usr/share/moraine/quips.txt
 	install -Dm644 "$srcdir"/moraine-insults.txt "$pkgdir"/usr/share/moraine/insults.txt

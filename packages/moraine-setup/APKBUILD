@@ -1,9 +1,9 @@
 # Menu-driven setup for the Moraine.
 pkgname=moraine-setup
-pkgver=2.1
-pkgrel=1
+pkgver=2.2
+pkgrel=0
 pkgdesc="Moraine setup tool (CU mode / WGP masks, governor, LLM server wizard and swap mode, vocabulary pruning)"
-url="https://example.invalid/moraine"
+url="https://github.com/hojnikb/moraine"
 arch="x86_64"
 license="MIT"
 depends="dialog jq ssl_client moraine-base llama-cpp-vulkan cyan-skillfish-governor-smu"
@@ -31,8 +31,4 @@ package() {
 	install -Dm644 "$srcdir"/moraine-setup.profile "$pkgdir"/etc/profile.d/moraine-setup.sh
 }
 
-sha512sums="
-d97f9e9775f0ae8a994f38cfc2b338419edc754ee7dab48d9b0bc3a715421e3ed011423032b856144268f7b698622189e130221a6ef8d37ec6acc5c785f58b2d  moraine-setup
-22ec45acf3cc98426b31455f70c4a4185420a074bebdb5cc7a7801d97d673782d335e66ce3593fde0484a87308648f86a11477302338656e3df5a392405aa9ab  moraine-setup.profile
-c3b09bbe0d99fdb2e4c48d35a95adbee814bd64de715f336a311057e124918649a292ff1f8a65b9e77850c388410f6fa861884f5245af41d0ef600139c000710  gguf-info.c
-"
+sha512sums=""

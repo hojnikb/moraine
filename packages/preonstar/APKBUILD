@@ -10,8 +10,8 @@
 # Pinned to a commit: the project changes daily. Bumping: set _commit and
 # _date, put a `git archive --prefix=PreonStar-$_commit/` tarball in the
 # builder's distfiles (or let abuild fetch it), and reset sha512sums.
-_commit=bd086b7b07c3bd2d85ce70e17c7e9a9cd5cc4fd2
-_date=20261211
+_commit=c98deb8931f7851313a606c4e4b8cea0dc398c8f
+_date=20261219
 
 pkgname=preonstar
 pkgver=0_git$_date
@@ -19,7 +19,7 @@ pkgrel=0
 pkgdesc="PreonStar (p36) inference server for Qwen3.6/3.8 and Inkling 2 Mini, Vulkan, BC-250 tuned"
 url="https://github.com/Trecto34/PreonStar"
 arch="x86_64"
-license="MIT"
+license="AGPL-3.0-only"
 depends="vulkan-loader"
 makedepends="glslang linux-headers vulkan-headers vulkan-loader-dev"
 options="!check"
@@ -49,6 +49,9 @@ package() {
 	install -m644 vulkan_w32/*.spv "$pkgdir"/usr/share/preonstar/vulkan_w32/
 	install -Dm644 tests/long_context_story_prompt.txt "$pkgdir"/usr/share/preonstar/bench-prompt.txt
 	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
+	# AGPL-3.0-only with additional terms (section 7(b)) since 2026-12-19;
+	# the NOTICE file must stay with the work.
+	install -Dm644 NOTICE "$pkgdir"/usr/share/licenses/$pkgname/NOTICE
 }
 
 sha512sums=""

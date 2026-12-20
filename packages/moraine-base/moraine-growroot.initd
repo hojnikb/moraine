@@ -1,15 +1,60 @@
 #!/sbin/openrc-run
-# One-shot: grow the root partition and filesystem to fill the disk the
-# image was written to. Leaves a marker so it only ever runs once.
+# One-shot, first boot: make the image fill the disk it was written to.
+#
+# The 0.9 layout (GPT names): ESP, moraine-a (system), moraine-data, and a
+# second system slot moraine-b for updates (moraine-update). The image
+# carries the first three; this creates moraine-b, the size of moraine-a,
+# at the end of the disk and grows moraine-data (models, llama state) over
+# everything in between. A disk too small for a second slot just grows the
+# data partition (no updates then).
+#
+# Older images (one root partition) grow the root partition instead.
+# Leaves a marker so it only ever runs once.
 
-description="Grow root partition to fill the disk (first boot)"
+description="Grow the data partition (or root) to fill the disk, add the second system slot (first boot)"
 
 MARKER=/var/lib/moraine/growroot.done
 
 depend() {
 	need localmount
 	after moraine-diskid
-	before llama-server
+	before llama-server moraine-data
+}
+
+pjson() { sfdisk -J "$1" 2>/dev/null; }
+pfield() {   # disk name field
+	pjson "$1" | jq -r --arg n "$2" --arg f "$3" '.partitiontable.partitions[] | select(.name == $n) | .[$f]' | head -n1
+}
+
+grow_ab() {   # disk root-partition
+	local disk=$1 dnode dstart slot last bstart min
+	dnode=$(pfield "$disk" moraine-data node)
+	dstart=$(pfield "$disk" moraine-data start)
+	slot=$(pfield "$disk" moraine-a size)
+	sfdisk --relocate gpt-bak-std "$disk" >/dev/null 2>&1
+	last=$(pjson "$disk" | jq -r '.partitiontable.lastlba')
+	[ -n "$dnode" ] && [ -n "$dstart" ] && [ -n "$slot" ] && [ -n "$last" ] || return 1
+	if [ -z "$(pfield "$disk" moraine-b node)" ]; then
+		bstart=$(( (last + 1 - slot) / 2048 * 2048 ))
+		# a slot only if at least 4 GiB stay for the data partition
+		min=$(( dstart + 4 * 1024 * 2048 ))
+		if [ "$bstart" -gt "$min" ]; then
+			ebegin "Second system slot (moraine-b, $((slot / 2048)) MiB) for updates"
+			echo ", $((bstart - dstart))" | sfdisk --no-reread --no-tell-kernel -q -N "$(cat /sys/class/block/"${dnode##*/}"/partition)" "$disk" >/dev/null 2>&1 &&
+			echo "start=$bstart, size=$slot, type=L, name=moraine-b" | sfdisk --no-reread --no-tell-kernel -q --append "$disk" >/dev/null 2>&1
+			eend $?
+		else
+			ewarn "Disk too small for a second system slot: updates need a reflash"
+			echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$(cat /sys/class/block/"${dnode##*/}"/partition)" "$disk" >/dev/null 2>&1
+		fi
+	else
+		# slot B exists (an update carried the marker away?): just fill
+		echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$(cat /sys/class/block/"${dnode##*/}"/partition)" "$disk" >/dev/null 2>&1
+	fi
+	partx -u "$disk" >/dev/null 2>&1; partx -a "$disk" >/dev/null 2>&1
+	ebegin "Growing the data partition ($dnode)"
+	resize2fs "$dnode" >/dev/null 2>&1
+	eend $?
 }
 
 start() {
@@ -26,13 +71,17 @@ start() {
 	num=$(cat /sys/class/block/"$name"/partition 2>/dev/null) || return 0
 	disk=/dev/$(basename "$(readlink -f /sys/class/block/"$name"/..)")
 
-	ebegin "Growing $part to fill $disk"
-	# Move the backup GPT header to the real end of the disk, then extend
-	# the partition, tell the kernel, and grow ext4 online.
-	sfdisk --relocate gpt-bak-std "$disk" >/dev/null 2>&1
-	echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$num" "$disk" >/dev/null 2>&1
-	partx -u -n "$num" "$disk" && resize2fs "$part" >/dev/null 2>&1
-	eend $? || return 0
+	if [ -n "$(pfield "$disk" moraine-data node)" ]; then
+		grow_ab "$disk" "$part"
+	else
+		ebegin "Growing $part to fill $disk"
+		# Move the backup GPT header to the real end of the disk, then extend
+		# the partition, tell the kernel, and grow ext4 online.
+		sfdisk --relocate gpt-bak-std "$disk" >/dev/null 2>&1
+		echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$num" "$disk" >/dev/null 2>&1
+		partx -u -n "$num" "$disk" && resize2fs "$part" >/dev/null 2>&1
+		eend $? || return 0
+	fi
 
 	mkdir -p "${MARKER%/*}" && : > "$MARKER"
 }

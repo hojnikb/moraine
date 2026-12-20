@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# After a system update (moraine-update) the new slot is booted once. When
+# it gets this far (default runlevel, local filesystems, network), it is
+# made the default; when the firmware fell back to the old slot instead,
+# the failed attempt is noted. Either way the trial ends here.
+
+description="Finish a system update (A/B slots)"
+
+depend() {
+	need localmount
+	after net moraine-data moraine-espimport
+}
+
+start() {
+	/usr/sbin/moraine-update boot-done >/dev/null 2>&1
+	return 0
+}

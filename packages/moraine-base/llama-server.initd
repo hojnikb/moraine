@@ -195,6 +195,9 @@ start_pre() {
 	# Where this run's output starts, for the load progress display.
 	_log_offset=$(stat -c %s "$output_log" 2>/dev/null || echo 0)
 
+	# llama.cpp-bc250 keeps its warm-start lists in ~/.cache/llama.cpp-bc250
+	supervise_daemon_args="$supervise_daemon_args --env HOME=/var/lib/llama"
+
 	if [ "$LLAMA_MODE" = swap ]; then
 		# API keys (if any) are checked by llama-swap; the engines listen
 		# on 127.0.0.1 only. -watch-config: profile edits apply at once.

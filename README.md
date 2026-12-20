@@ -16,7 +16,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.8, early and experimental. It boots, it loads models, it answers
+> **Status:** version 0.9, early and experimental. It boots, it loads models, it answers
 > questions. Occasionally it answers them *correctly*. Rough edges are
 > included free of charge. [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are very welcome;
 > complaints about the jokes will be read aloud to the board, which has
@@ -26,15 +26,24 @@ use is a megabyte the model gets.** It will bring this up at parties.
 
 ## Features
 
-- **Boots straight into an LLM server.** [llama.cpp](https://github.com/ggml-org/llama.cpp)'s
-  `llama-server` on the Vulkan backend: `/v1/chat/completions`, `/v1/models`
-  and friends, plus an optional web chat UI for when you want to talk to it
-  like a person instead of like a `curl` command.
+- **Boots straight into an LLM server.** [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250),
+  llama.cpp with patches for this board, serves `/v1/chat/completions`,
+  `/v1/models` and friends over Vulkan, plus an optional web chat UI for
+  when you want to talk to it like a person instead of like a `curl`
+  command. Models that fit run as plain upstream llama.cpp. Mixture-of-experts
+  models that are far too big, like the 95B NemoChonk-Nano or the 125B
+  Flash Next, run in **NVMe mode**: the experts stay on the drive and are
+  called up into a GPU expert cache when a token needs them.
+- **Updates without reflashing.** Two system slots: an update downloads the
+  next release from GitHub into the slot that isn't running, keeps your
+  settings, profiles and models, and boots it once. If it doesn't come up,
+  power-cycle and you're back where you were. One button on the admin page,
+  one menu entry in the console.
 - **Two more engines for the models that deserve them.**
   [QuarkStar](https://github.com/Ninnix/q36) (`q36-server`) is a small C
   engine for a handful of models, Qwen3.6-35B-A3B, Qwen3.8-27B, the 50 GB
-  Qwen3.8 Flash Next (streamed from disk), Qwen4-35B-A3B and Inkling 2
-  Mini, tuned on this very board. [PreonStar](https://github.com/Trecto34/PreonStar)
+  Qwen3.8 Flash Next (streamed from disk), Qwen4-35B-A3B, Muse Glimmer 1.5
+  and Inkling 2 Mini, tuned on this very board. [PreonStar](https://github.com/Trecto34/PreonStar)
   (`p36-server`) is its fork with even more BC-250 tuning, its own
   board-specific weight format for Qwen4-35B-A3B (~95 tokens/s, ~140 with
   speculative decoding, by its project's numbers) and the fastest Inkling 2
@@ -212,8 +221,9 @@ bookshelf. Give it a proper PSU and a fan that means business.
    also work.
 3. *(Optional)* Open the small FAT partition `MORAINE` and add SSH keys
    (`moraine/authorized_keys`) or a password (`moraine/root-password`).
-4. **Boot** the BC-250 from the stick (UEFI). On first boot the root partition
-   stretches to fill the whole drive, like a cat on a warm bed.
+4. **Boot** the BC-250 from the stick (UEFI). On first boot the data
+   partition stretches to fill the whole drive, like a cat on a warm bed,
+   leaving room at the end for the second system slot that updates go into.
 5. **Log in** as `root` / `moraine` (the console shows the box's IP address). Yes, really. No, it's not staying that way:
    the setup tool nags you to change it immediately, and then offers the
    wizard.
@@ -237,6 +247,91 @@ bookshelf. Give it a proper PSU and a fan that means business.
 `http://<box>:8081/` is the admin page (same login). `moraine-status` shows
 memory, GPU state, storage link speed and server health on one screen, for when you want to know what it's doing without asking it
 and getting a 400-word answer.
+
+## What's new in 0.9
+
+The "it updates itself now, and the big models moved in" release.
+
+- **llama.cpp is now llama.cpp-bc250.** The built-in llama.cpp is
+  [hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250)
+  rev 38.1: upstream llama.cpp b13539 plus seven patches for this board.
+  For a model that fits it is plain upstream and minds its own business.
+  For a mixture-of-experts model whose experts don't fit, it switches to
+  **NVMe mode**: every layer runs on the GPU, the routed experts are read
+  from the drive with `O_DIRECT` into a GPU expert cache sized from the free
+  memory, with read-ahead, cache-aware routing and an elastic cache that
+  gives memory back when the system needs it. It also fuses Inkling 2's
+  small ops (~+38% decode on this board). Since b13358 llama.cpp builds its
+  own shader compiler; Moraine ships its sources with the package, so the
+  build stays offline.
+- **NemoChonk-Nano-95B-A7B (Mistral 5 Nano).** 95B parameters, 7B active,
+  512 experts, about 50 GB, on a 16 GB board, in NVMe mode. The fork's board
+  results: 11.3 tokens/s with the `balanced` preset (13.0 with a second
+  copy on a USB drive), 6.8 `quality`, 3.7 `quality-exact`. Moraine detects
+  it, turns NVMe mode on, offers the presets instead of the context and KV
+  steps (they set those themselves), turns warm start on (the first reply
+  after a load ~14 instead of ~8.5 tokens/s), skips the start check that
+  would compare 50 GB with 16 GB, and passes llama.cpp's NemoChonk chat
+  template with tools and thinking (the GGUF's own one is text-only). It
+  is on the new llama.cpp-bc250 download list: AtomicChat's MXFP4_MOE and
+  unsloth's UD-Q4_K_XL, both tested by the fork. Put it on the M.2 NVMe
+  drive. **Qwen3.8 Flash Next** takes the same path on llama.cpp now (~16
+  tokens/s balanced, against ~2.4 with QuarkStar's SSD streaming).
+- **Muse Glimmer 1.5 30B.** Meta's dense 30B (52 layers, a sliding window on
+  three of every four) runs on llama.cpp (with images *and video* through
+  its projector) and on QuarkStar, which added it on 19-20 December with
+  Vulkan kernels for this board, a disk-streamed vision projector and
+  speculative decoding with a 597 MB DFlash2 draft head: ~24 tokens/s plain,
+  ~32 with the head on short prompts, 33 at a 64K prompt, by QuarkStar's
+  numbers. Moraine finds the head next to the model and passes QuarkStar's
+  settings (`--mtp-draft 4 --mtp-margin 0`). The UD-IQ3_XXS file, the head
+  and the projectors are on the QuarkStar and llama.cpp-bc250 download
+  lists.
+- **System updates (preliminary).** The disk layout is new: the boot
+  partition, two system slots of 2 GiB (`moraine-a`, `moraine-b`) and a data
+  partition (`moraine-data`) that takes the rest of the disk and holds
+  `/models` and the engines' state. An update (console: *System update*;
+  admin page: *System update* card; or `moraine-update install`):
+  1. checks `github.com/hojnikb/moraine/releases/latest` for a newer
+     release with a `moraine-root.img.xz`;
+  2. downloads it to the data partition (resumable) and checks it against
+     the release's `SHA256SUMS` (and its signature, if the image was built
+     with a release key) before writing anything;
+  3. writes it into the slot that isn't running, carries your settings over
+     (`/etc/moraine` with the profiles, the LLM server config, passwords,
+     SSH keys, network, CU mode, governor, GTT), and has the new system
+     build its own boot image on the boot partition;
+  4. asks the firmware to boot it once (UEFI `BootNext`). When it comes up,
+     it becomes the default. When it doesn't, the next power cycle boots
+     the old slot as if nothing happened. Firmware that ignores `BootNext`
+     gets the direct way: the new boot image becomes the default and the
+     old one stays next to it as `EFI/moraine/previous.efi`.
+
+  *Boot the other slot next* switches back by hand. Models never move:
+  they're on the data partition. This is the first version: it has run in
+  the build sandbox, not on a board, and **0.8 disks need one last reflash**
+  to get the new layout (copy `/etc/moraine` and your models off first).
+- **Fixed: Qwen4 from QuarkStar's download list fell back to llama.cpp.**
+  That GGUF has 41 blocks (40 plus the MTP layer); Moraine wanted exactly
+  40, so neither QuarkStar nor PreonStar was offered. Both 40 and 41 count
+  now (Flash Next: 48 and 49), as they already did for Qwen3.6.
+- **Fixed: activating a profile from the list** (console or admin page)
+  wrote the engine arguments without the model's metadata. Profiles whose
+  arguments depend on the model (Qwen4 and Muse draft heads, NVMe mode)
+  came out wrong until edited in the wizard.
+- **PreonStar is AGPL now.** Since 19 December PreonStar is AGPL-3.0-only
+  with an attribution term; Moraine ships it unchanged, with its `NOTICE`,
+  and credits it as asked (see Acknowledgements). Moraine's own scripts
+  stay MIT.
+- **Fresh upstream bits.** Alpine 3.25.1, `linux-lts` 7.3.10 (the 40 CU
+  patch still applies), QuarkStar `9450a58` (Muse Glimmer 1.5, Qwen4
+  thinking levels and steering), PreonStar `c98deb8` (SealKV disk KV
+  checkpoints, the exact Qwen pre-tokenizer), llama-swap v285, Mesa 26.3.2
+  (still the latest stable). The governor and the 40 CU patch had no new
+  commits.
+
+Upgrading from 0.8: reflash (one last time). Copy `/etc/moraine` off first
+to keep your profiles, and your models if they live on the same disk.
 
 ## What's new in 0.8
 
@@ -588,13 +683,14 @@ take.
 
 | Component | Version / source |
 |---|---|
-| Base system | Alpine Linux 3.25 (musl, busybox, OpenRC, dropbear) |
-| Kernel | Alpine `linux-lts` 7.3.8 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
+| Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
+| Kernel | Alpine `linux-lts` 7.3.10 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
 | GPU driver | Mesa 26.3.2 (mainline), RADV only, built without LLVM |
-| Inference | llama.cpp b13190 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
-| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `dc61b6e`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Inkling 2 Mini |
-| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `bd086b7`), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B (GGUF and BCQ) and Inkling 2 Mini |
-| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v281 (upstream release binary), for swap mode |
+| Inference | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 38.1 (llama.cpp b13539 + BC-250 patches: NVMe mode, fused Inkling ops), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `9450a58`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini |
+| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `c98deb8`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B (GGUF and BCQ) and Inkling 2 Mini |
+| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v285 (upstream release binary), for swap mode |
+| Updates | `moraine-update`: A/B system slots, releases from this repository |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch (commit `34cea69`), fixed at the stock 1500 MHz |
 | Monitoring | [amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top) (from Alpine edge/testing) |
@@ -624,6 +720,31 @@ It happens to the best of us. Your options, sorted from "calm" to "it's
   boot skips the server once, and you can go pick a smaller model with your
   dignity mostly intact.
 
+## Updates
+
+Installed boards update from this repository's
+[releases](https://github.com/hojnikb/moraine/releases). A release that
+boards can install carries three files: `moraine.img.xz` (new installs),
+`moraine-root.img.xz` (the system slot, what updates write) and
+`SHA256SUMS` covering both. `./build.sh release` makes all three.
+
+The disk, from the front: the boot partition (`MORAINE`, FAT), system slot
+`moraine-a`, the data partition `moraine-data` (`/data`: models, engine
+state, downloads) and, at the end, system slot `moraine-b`, made on the
+first boot if the disk has room for it. The running system is never
+written by an update; the slots take turns.
+
+Signed releases: set `RELEASE_SIGNING_KEY` (an RSA or EC private key in PEM,
+best in `config.local`, never in the repository) and build. The image then
+carries the public key and installs only updates whose `SHA256SUMS` comes
+with a valid `SHA256SUMS.sig`, which `./build.sh release` writes. Keep the
+key safe: boards built with it will refuse releases signed by anything
+else.
+
+From the command line: `moraine-update check`, `moraine-update install`
+(runs in the background; `moraine-update status` shows the progress),
+`moraine-update rollback` (boot the other slot next), `moraine-update log`.
+
 ## Building from source
 
 Any x86_64 Linux host with root (or a privileged container) can build the
@@ -636,7 +757,8 @@ git clone https://github.com/hojnikb/moraine.git
 cd moraine
 $EDITOR config.env          # optional: hostname, password, keys, defaults
 sudo ./build.sh             # builder -> packages -> rootfs -> image
-# output: work/out/moraine.img
+# output: work/out/moraine.img (+ moraine-root.img, the system slot alone)
+sudo ./build.sh release     # work/out/release: moraine.img.xz, moraine-root.img.xz, SHA256SUMS
 ```
 
 Individual stages: `./build.sh packages [pkg...]`, `rootfs`, `image`,
@@ -650,23 +772,25 @@ config.env                      build settings (config.local overrides)
 build.sh                        builder / packages / rootfs / image
 overlay/                        static files copied into the rootfs
 packages/
-  moraine-base/                 GTT sizing, first-boot growth, boot-partition import,
-                                llama-server service, load progress, UKI tooling, status
+  moraine-base/                 GTT sizing, first-boot disk layout, boot-partition import,
+                                llama-server service, load progress, UKI tooling, status,
+                                moraine-update (A/B system updates)
   moraine-setup/                menu-driven setup tool, downloader, GGUF metadata
                                 reader, vocabulary pruner
   moraine-admin/                web admin page (busybox httpd CGI)
   bc250-amdgpu-40cu/            patched amdgpu.ko, pinned to the linux-lts version
   quarkstar/, preonstar/        the two small engines
+  llama-cpp-vulkan/             llama.cpp-bc250 (upstream llama.cpp + the fork's patches)
   llama-swap/                   llama-swap (release binary), for swap mode
   cyan-skillfish-governor-smu/  GPU governor + service + config
-  llama-cpp-vulkan/             llama.cpp server/bench
   mesa-radv-minimal/            RADV-only Mesa
 ```
 
 `config.local`, if present, is read after `config.env` and is the place
 for personal settings (it is in `.gitignore`); `EXTRA_CA_BUNDLE` there adds
 a CA certificate for builds behind a TLS-inspecting proxy. Packages built
-from GitHub source archives (llama.cpp, QuarkStar, PreonStar, the governor)
+from GitHub source archives (llama.cpp, llama.cpp-bc250 and Shaderc, QuarkStar,
+PreonStar, the governor)
 ship with empty `sha512sums`: the first build computes them and writes them
 back into `packages/*/APKBUILD`, so review and commit them if you want
 later builds pinned. The kernel, Mesa and llama-swap tarballs are pinned to
@@ -698,9 +822,15 @@ bump, like a very specific parrot.
   takes one, and swap mode adds them for both). Their compute-buffer
   estimates in Moraine are rough figures; the "context buffers" line in the
   log is the real one.
-- **Kernel 7.3 is new here.** 0.8 moves from 6.18 to Alpine's 7.3 LTS
-  kernel; it has been tested on a real BC-250. If something regresses on
-  yours, 0.7 (6.18) is one reflash away; please report it.
+- **Updates are new.** The A/B updater has run in the build sandbox, not on
+  a board. Whether a given BC-250 firmware honours UEFI `BootNext` is
+  exactly the kind of thing only a board can say; Moraine falls back to
+  replacing the default boot file and keeping the old one, which needs a
+  hand at the firmware's boot menu if the new system doesn't start.
+- **NVMe mode wants the NVMe drive.** NemoChonk-Nano and Flash Next read
+  experts for every token. From the M.2 slot that is ~11-16 tokens/s; from
+  a USB stick it is a lot less. A second copy on a USB drive helps (put it
+  in a `models` folder there; it is read alongside the main one).
 - **Swap mode switches by loading.** Asking for another profile unloads
   the running one and loads the new one: seconds for a small model on
   NVMe, minutes for a big one from USB. Clients with short timeouts may
@@ -722,9 +852,12 @@ Moraine is mostly other people's excellent work, arranged with enthusiasm:
 
 - [Alpine Linux](https://alpinelinux.org), the base system and build tooling
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) and [Mesa](https://mesa3d.org)
+- [hojnikb/llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250), the BC-250 patches (NVMe mode, fused Inkling ops)
 - [Ninnix/q36](https://github.com/Ninnix/q36) (QuarkStar), itself a port of
   antirez's [DwarfStar](https://github.com/antirez/ds4)
-- [Trecto34/PreonStar](https://github.com/Trecto34/PreonStar) and its BCQ quantizer, [Trecto34/bcq-quant](https://github.com/Trecto34/bcq-quant)
+- Based on PreonStar by Trecto (Adan de Oliveira):
+  https://github.com/Trecto34/PreonStar. BCQ quant format and quantizer by
+  Trecto (Adan de Oliveira): https://github.com/Trecto34/bcq-quant
 - [mostlygeek/llama-swap](https://github.com/mostlygeek/llama-swap)
 - [filippor/cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), the SMU-based GPU governor
 - [duggasco/bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), the 40 CU `amdgpu` patch
@@ -737,8 +870,9 @@ Moraine is mostly other people's excellent work, arranged with enthusiasm:
 
 The build scripts, setup tools and service files in this repository are
 MIT-licensed; see [LICENSE](LICENSE). Every packaged component
-keeps its own upstream license (GPL-2.0 for the kernel module, MIT for Mesa
-and llama.cpp, and so on).
+keeps its own upstream license (GPL-2.0 for the kernel module, MIT for Mesa,
+llama.cpp and llama.cpp-bc250, AGPL-3.0-only with an attribution term for
+PreonStar, and so on); the image carries them in `/usr/share/licenses`.
 
 Moraine is an independent project, not affiliated with or endorsed by AMD,
 ASRock, Sony or the Alpine Linux project. None of them asked for this. Some

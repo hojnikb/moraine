@@ -26,7 +26,7 @@ TARGET_PKGS="
 	alpine-baselayout alpine-keys alpine-release apk-tools musl-utils
 	busybox busybox-openrc busybox-mdev-openrc openrc kmod
 	linux-lts linux-firmware-amdgpu linux-firmware-rtl_nic
-	e2fsprogs dropbear dropbear-openrc ca-certificates-bundle
+	e2fsprogs dropbear dropbear-openrc ca-certificates-bundle efibootmgr jq
 	moraine-base cyan-skillfish-governor-smu mesa-radv-minimal
 	llama-cpp-vulkan quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-setup moraine-admin
 	amdgpu_top@testing nano
@@ -166,12 +166,24 @@ write_generated_config() {
 	ROOT_UUID=$(cat /proc/sys/kernel/random/uuid)
 	ESP_VOLID=$(od -An -tx1 -N4 /dev/urandom | tr -d ' \n' | tr a-f A-F)
 	ESP_UUID="$(echo "$ESP_VOLID" | cut -c1-4)-$(echo "$ESP_VOLID" | cut -c5-8)"
-	printf 'ROOT_UUID=%s\nESP_VOLID=%s\nESP_UUID=%s\n' "$ROOT_UUID" "$ESP_VOLID" "$ESP_UUID" \
-		> "$T/etc/moraine/image-ids"
+	DATA_UUID=$(cat /proc/sys/kernel/random/uuid)
+	printf 'ROOT_UUID=%s\nESP_VOLID=%s\nESP_UUID=%s\nDATA_UUID=%s\nLAYOUT=ab\nVERSION=%s\n' \
+		"$ROOT_UUID" "$ESP_VOLID" "$ESP_UUID" "$DATA_UUID" "$MORAINE_VERSION" > "$T/etc/moraine/image-ids"
+	# /data: models and engine state, kept across system updates (the
+	# moraine-data service binds its folders over /srv/models and
+	# /var/lib/llama)
+	mkdir -p "$T/data"
 	cat > "$T/etc/fstab" <<-EOF
 		UUID=$ROOT_UUID  /          ext4  rw,noatime,commit=60  0 1
+		UUID=$DATA_UUID  /data      ext4  rw,noatime,commit=60  0 2
 		UUID=$ESP_UUID  /boot/efi  vfat  noauto,umask=0077,utf8  0 2
 	EOF
+	printf 'UPDATE_REPO=%s\n' "${UPDATE_REPO:-hojnikb/moraine}" > "$T/etc/moraine/update.conf"
+	if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+		# releases are signed: the image only installs signed updates
+		openssl pkey -in "$RELEASE_SIGNING_KEY" -pubout -out "$T/etc/moraine/update-key.pem" ||
+			die "cannot read RELEASE_SIGNING_KEY"
+	fi
 
 	mkdir -p "$T/etc/kernel"
 	echo "root=UUID=$ROOT_UUID rootfstype=ext4 modules=ext4 rw quiet loglevel=0 nowatchdog $( [ "${MEM_SAVE:-yes}" = yes ] && echo "$MEM_SAVE_ARGS") $CMDLINE_EXTRA" \
@@ -276,8 +288,8 @@ enable_services() {
 	rm -rf "$T/etc/runlevels"
 	add sysinit  devfs dmesg moraine-gtt mdev hwdrivers
 	add boot     modules sysctl hostname bootmisc syslog root fsck localmount \
-	             seedrng networking moraine-diskid moraine-growroot moraine-espimport
-	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-admin moraine-issue
+	             seedrng networking moraine-diskid moraine-growroot moraine-data moraine-espimport
+	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-admin moraine-issue moraine-update-boot
 	# llama-server only starts at boot once a model is configured
 	# (moraine-setup enables it when you save a model).
 	[ -n "$LLAMA_MODEL" ] && add default llama-server
@@ -356,10 +368,14 @@ stage_image() {
 	log "Disk image"
 	mkdir -p "$B/out" "$OUT"
 
-	local used root_mb esp_mb total_mb
+	local used root_mb esp_mb data_mb uid
 	esp_mb=$ESP_SIZE_MB
 	used=$(du -sm "$T" | cut -f1)
-	root_mb=${ROOT_SIZE_MB:-$((used + used / 4 + 256))}
+	root_mb=${SLOT_SIZE_MB:-2048}
+	data_mb=${DATA_SIZE_MB:-256}
+	[ $((used + 256)) -le "$root_mb" ] || die "the system ($used MiB) does not fit a $root_mb MiB slot (SLOT_SIZE_MB)"
+	uid=$(awk -F: '$1 == "llama" { print $3 ":" $4 }' "$T/etc/passwd")
+	[ -n "$uid" ] || die "no llama user in the target"
 
 	# filesystem IDs chosen in write_generated_config (UKI cmdline + fstab)
 	[ -f "$T/etc/moraine/image-ids" ] || die "no image IDs in target; run ./build.sh rootfs"
@@ -379,20 +395,51 @@ stage_image() {
 		# metadata_csum_seed: the UUID can be changed while mounted (moraine-diskid)
 		mkfs.ext4 -q -F -L moraine-root -U $ROOT_UUID -O metadata_csum_seed -m 1 -d /target root.img
 
-		truncate -s $((1 + esp_mb + root_mb + 1))M disk.img
+		# the data partition starts small and fills the disk on the first boot
+		rm -rf /out/data.d && mkdir -p /out/data.d/models /out/data.d/llama /out/data.d/.update
+		chmod 0777 /out/data.d/models; chown $uid /out/data.d/llama; chmod 0750 /out/data.d/llama
+		truncate -s ${data_mb}M data.img
+		mkfs.ext4 -q -F -L moraine-data -U $DATA_UUID -O metadata_csum_seed -m 0 -d /out/data.d data.img
+		rm -rf /out/data.d
+
+		truncate -s $((1 + esp_mb + root_mb + data_mb + 1))M disk.img
 		sfdisk -q disk.img <<-EOF
 			label: gpt
 			start=2048, size=$((esp_mb * 2048)), type=U, name=\"ESP\"
-			start=$(((1 + esp_mb) * 2048)), size=$((root_mb * 2048)), type=L, name=\"moraine-root\"
+			start=$(((1 + esp_mb) * 2048)), size=$((root_mb * 2048)), type=L, name=\"moraine-a\"
+			start=$(((1 + esp_mb + root_mb) * 2048)), size=$((data_mb * 2048)), type=L, name=\"moraine-data\"
 		EOF
 		dd if=esp.img  of=disk.img bs=1M seek=1 conv=notrunc status=none
 		dd if=root.img of=disk.img bs=1M seek=$((1 + esp_mb)) conv=notrunc status=none
-		rm -f esp.img root.img
+		dd if=data.img of=disk.img bs=1M seek=$((1 + esp_mb + root_mb)) conv=notrunc status=none
+		rm -f esp.img data.img
 	"
 	mv "$B/out/disk.img" "$OUT/$IMAGE_NAME"
+	# the system slot alone, for updates of installed boards (moraine-update)
+	mv "$B/out/root.img" "$OUT/moraine-root.img"
 	cp "$B/out/BOOTX64.EFI" "$OUT/BOOTX64.EFI"
 	log "Done: $OUT/$IMAGE_NAME ($(du -h "$OUT/$IMAGE_NAME" | cut -f1))"
 	echo "    Write it with:  dd if=$OUT/$IMAGE_NAME of=/dev/<disk> bs=4M conv=fsync status=progress"
+	echo "    Release assets:  ./build.sh release  (moraine.img.xz, moraine-root.img.xz, SHA256SUMS)"
+}
+
+# --------------------------------------------------------------------------
+# GitHub release files: the full image (new installs), the system slot
+# (moraine-update on installed boards) and their checksums, signed with
+# RELEASE_SIGNING_KEY (an RSA or EC private key, PEM) if it is set.
+stage_release() {
+	[ -f "$OUT/$IMAGE_NAME" ] && [ -f "$OUT/moraine-root.img" ] || die "no image; run ./build.sh image"
+	log "Release files"
+	local d="$OUT/release"
+	mkdir -p "$d"
+	xz -T0 -9 -c "$OUT/$IMAGE_NAME" > "$d/$IMAGE_NAME.xz"
+	xz -T0 -9 -c "$OUT/moraine-root.img" > "$d/moraine-root.img.xz"
+	( cd "$d" && sha256sum "$IMAGE_NAME.xz" moraine-root.img.xz > SHA256SUMS )
+	if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
+		openssl dgst -sha256 -sign "$RELEASE_SIGNING_KEY" -out "$d/SHA256SUMS.sig" "$d/SHA256SUMS" ||
+			die "signing failed"
+	fi
+	ls -l "$d"
 }
 
 # --------------------------------------------------------------------------
@@ -404,8 +451,9 @@ case "${1:-all}" in
 	packages) shift; stage_builder; stage_packages "$@" ;;
 	rootfs)   stage_builder; stage_rootfs ;;
 	image)    stage_image ;;
+	release)  stage_release ;;
 	all)      stage_builder; stage_packages; stage_rootfs; umount_all; stage_image ;;
 	shell)    builder_mounts; chroot "$B" /bin/sh -l ;;
 	clean)    umount_all; rm -rf "$WORK" ;;
-	*)        die "usage: $0 [all|builder|packages|rootfs|image|shell|clean]" ;;
+	*)        die "usage: $0 [all|builder|packages|rootfs|image|release|shell|clean]" ;;
 esac

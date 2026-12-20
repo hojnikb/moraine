@@ -61,6 +61,17 @@ for b in /sys/block/sd* /sys/block/nvme*; do
 done
 echo "  (USB 2.0 caps reads at ~40 MB/s; use a USB 3.0 port and stick for fast model loading)"
 
+echo "== System"
+if [ -x /usr/sbin/moraine-update ]; then
+	st=$(/usr/sbin/moraine-update status 2>/dev/null)
+	v() { printf '%s\n' "$st" | sed -n "s/^$1=//p" | head -n1; }
+	if [ "$(v layout)" = ab ]; then
+		printf '  %-13s Moraine %s, slot %s (other slot: %s)\n' "running:" "$(v version)" "$(v slot | tr a-z A-Z)" "$(v other_version | sed 's/^$/empty/')"
+		[ -n "$(v latest)" ] && printf '  %-13s %s%s\n' "latest:" "$(v latest)" "$( [ "$(v available)" = yes ] && echo "  <- update available (moraine-setup: System update)")"
+	else
+		printf '  %-13s Moraine %s (single-system layout: updates need a reflash)\n' "running:" "$(v version)"
+	fi
+fi
 echo "== Services"
 for s in cyan-skillfish-governor-smu llama-server; do
 	printf '  %-28s %s\n' "$s" "$(rc-service "$s" status 2>/dev/null | sed 's/.*status: //')"

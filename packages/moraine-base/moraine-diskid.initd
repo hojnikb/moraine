@@ -60,17 +60,31 @@ set_fat_volid() {   # device HEX8
 	printf "$b" | dd of="$1" bs=1 seek=$((6 * 512 + 67)) count=4 conv=notrunc 2>/dev/null
 }
 
+# the data partition (0.9 layout): the device fstab mounts at /data
+data_of() {   # disk-of-root
+	local u d
+	u=$(awk '$2 == "/data" { sub(/^UUID=/, "", $1); print $1 }' /etc/fstab)
+	[ -n "$u" ] || return 0
+	for d in /sys/class/block/"$1"*; do
+		[ -e "$d/partition" ] || continue
+		[ "$(idval "/dev/${d##*/}" UUID)" = "$u" ] && { echo "/dev/${d##*/}"; return; }
+	done
+}
+
 start() {
-	local root esp disk ruuid euuid n tries nr ne nvid rc
+	local root esp disk ruuid euuid n tries nr ne nvid rc data duuid nd slot
 	root=$(root_device)
 	[ -b "$root" ] || return 0
 	esp=$(esp_of "$root")
 	ruuid=$(idval "$root" UUID)
 	euuid=$(idval "$esp" UUID)
 	[ -n "$ruuid" ] || return 0
+	data=$(data_of "$(basename "$(readlink -f /sys/class/block/"$(basename "$root")"/..)")")
+	duuid=; [ -n "$data" ] && duuid=$(idval "$data" UUID)
 
 	n=$(others "$ruuid" "$root")
 	[ -n "$euuid" ] && n=$((n + $(others "$euuid" "$esp")))
+	[ -n "$duuid" ] && n=$((n + $(others "$duuid" "$data")))
 	if [ "$n" -eq 0 ]; then
 		rm -f "$TRIES"
 		return 0
@@ -123,6 +137,12 @@ start() {
 	if mount -t vfat -o rw,umask=0077 "$esp" "$ESPMNT" 2>/dev/null; then
 		cp /run/moraine/diskid-uki.efi "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" &&
 			mv -f "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" "$ESPMNT/EFI/BOOT/BOOTX64.EFI" && rc=0
+		# 0.9 layout: the slot's own copy (moraine-update boots slots by it)
+		slot=$(sfdisk -J "$disk" 2>/dev/null | jq -r --arg d "$root" '.partitiontable.partitions[] | select(.node == $d) | .name' 2>/dev/null)
+		case $slot in moraine-a|moraine-b)
+			mkdir -p "$ESPMNT/EFI/moraine"
+			cp /run/moraine/diskid-uki.efi "$ESPMNT/EFI/moraine/slot-${slot#moraine-}.efi" ;;
+		esac
 		sync
 		umount "$ESPMNT"
 	fi
@@ -142,12 +162,25 @@ start() {
 		eend $? || ne=$euuid
 	fi
 	[ -n "$disk" ] && sfdisk -q --no-reread --no-tell-kernel --disk-id "$disk" "$(cat /proc/sys/kernel/random/uuid)" >/dev/null 2>&1
-	[ -n "$disk" ] && for n in 1 2; do
+	# 4b. the data partition (unmounted this early)
+	if [ -n "$duuid" ] && [ "$(others "$duuid" "$data")" -gt 0 ]; then
+		nd=$(cat /proc/sys/kernel/random/uuid)
+		ebegin "New data partition UUID"
+		if tune2fs -U "$nd" "$data" >/dev/null 2>&1; then
+			sed -i "s/UUID=$duuid /UUID=$nd /" /etc/fstab
+			sed -i "s/^DATA_UUID=.*/DATA_UUID=$nd/" /etc/moraine/image-ids
+			eend 0
+		else
+			eend 1
+		fi
+	fi
+	[ -n "$disk" ] && for n in $(cd /sys/class/block && for c in "$(basename "$disk")"*; do cat "$c/partition" 2>/dev/null; done); do
 		sfdisk -q --no-reread --no-tell-kernel --part-uuid "$disk" "$n" "$(cat /proc/sys/kernel/random/uuid)" >/dev/null 2>&1
 	done
 
 	# 5. fstab follows
 	sed -i -e "s/UUID=$ruuid/UUID=$nr/g" ${euuid:+-e "s/UUID=$euuid/UUID=$ne/g"} /etc/fstab
+	sed -i -e "s/^ROOT_UUID=.*/ROOT_UUID=$nr/" -e "s/^ESP_UUID=.*/ESP_UUID=$ne/" -e "s/^ESP_VOLID=.*/ESP_VOLID=$nvid/" /etc/moraine/image-ids 2>/dev/null
 
 	einfo "Rebooting so each disk boots its own root..."
 	sync

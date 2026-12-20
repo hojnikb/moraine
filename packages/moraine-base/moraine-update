@@ -1,0 +1,393 @@
+#!/bin/sh
+# moraine-update: whole-system updates from GitHub releases, A/B style.
+#
+# The disk holds two system slots (GPT names moraine-a and moraine-b) and a
+# data partition (moraine-data: models, llama state, downloads). An update
+# writes a release's root filesystem image (moraine-root.img.xz) into the
+# slot that is NOT running, carries the settings over (/etc/moraine,
+# passwords, SSH keys, network, CU mode, governor), builds that slot's boot
+# image (UKI) on the ESP and asks the firmware to boot it ONCE (UEFI
+# BootNext). If the new system comes up, moraine-update-boot makes it the
+# default; if it doesn't, the next power cycle boots the old slot as if
+# nothing happened. Firmware that ignores BootNext gets "direct" mode: the
+# new UKI becomes the default boot file and the old one is kept as
+# EFI/moraine/previous.efi (pick it from the firmware's boot menu, or run
+# "moraine-update rollback" from the new system).
+#
+# usage: moraine-update status | check | install [VERSION] | job ... |
+#        rollback | boot-done | log
+#   install runs in the background (state: /run/moraine/update.state),
+#   "job" is that background part.
+#
+# Releases come from https://github.com/$UPDATE_REPO (default
+# hojnikb/moraine, /etc/moraine/update.conf): the latest non-prerelease,
+# with the assets moraine-root.img.xz and SHA256SUMS. The checksum is
+# checked before anything is written; if /etc/moraine/update-key.pem exists,
+# SHA256SUMS must also carry a valid signature (SHA256SUMS.sig, openssl).
+set -u
+
+UPDATE_REPO=hojnikb/moraine
+UPDATE_ASSET=moraine-root.img.xz
+[ -r /etc/moraine/update.conf ] && . /etc/moraine/update.conf
+
+RUN=/run/moraine
+STATE=$RUN/update.state
+LOCK=$RUN/update.lock
+CHECK=/var/lib/moraine/update-check      # last "check" result (key=value)
+LOG=/var/log/moraine-update.log
+DATA=/data
+DL=$DATA/.update
+ESPMNT=$RUN/update-esp
+NEWMNT=$RUN/update-root
+UKIDIR=EFI/moraine                        # on the ESP
+TRIAL=moraine/update-trial                # on the ESP: slot=.. mode=.. version=..
+IDS=/etc/moraine/image-ids
+
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+die() { echo "moraine-update: $*" >&2; log "error: $*"; exit 1; }
+
+# key=value from a file
+kv() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n1 | sed "s/^['\"]//; s/['\"]$//"; }
+
+current_version() { kv /etc/os-release VERSION_ID; }
+
+# "1.2.3" > "1.2" ? (numeric fields, missing = 0; a suffix like -rc1 sorts
+# before the plain version)
+version_gt() {
+	awk -v a="$1" -v b="$2" 'BEGIN {
+		sub(/^v/, "", a); sub(/^v/, "", b)
+		na = split(a, x, /[.-]/); nb = split(b, y, /[.-]/)
+		n = na > nb ? na : nb
+		for (i = 1; i <= n; i++) {
+			p = (i in x) ? x[i] : 0; q = (i in y) ? y[i] : 0
+			if (p ~ /^[0-9]+$/ && q ~ /^[0-9]+$/) { if (p + 0 != q + 0) exit !(p + 0 > q + 0) }
+			else if (p != q) { if (p == 0) exit 0; if (q == 0) exit 1; exit !(p > q) }
+		}
+		exit 1 }'
+}
+
+# --------------------------------------------------------------- the disk
+root_dev() {
+	local d
+	d=$(awk '$2 == "/" && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	[ -b "$d" ] || d=$(findfs "$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)" 2>/dev/null)
+	[ -b "$d" ] && readlink -f "$d"
+}
+disk_of() { echo "/dev/$(basename "$(readlink -f /sys/class/block/"$(basename "$1")"/..)")"; }
+partnum() { cat /sys/class/block/"$(basename "$1")"/partition 2>/dev/null; }
+
+# partition device with GPT name $2 on disk $1
+part_by_name() {
+	local n
+	n=$(sfdisk -J "$1" 2>/dev/null | jq -r --arg n "$2" '.partitiontable.partitions[] | select(.name == $n) | .node' 2>/dev/null | head -n1)
+	[ -b "$n" ] && echo "$n"
+}
+part_size_mib() { echo $(( $(cat /sys/class/block/"$(basename "$1")"/size) / 2048 )); }
+
+# Sets ROOT DISK SLOT (a|b) OTHER OTHERDEV ESP; fails on the 0.8 layout
+layout() {
+	ROOT=$(root_dev) || return 1
+	[ -b "$ROOT" ] || return 1
+	DISK=$(disk_of "$ROOT")
+	local a b
+	a=$(part_by_name "$DISK" moraine-a)
+	b=$(part_by_name "$DISK" moraine-b)
+	ESP=$(part_by_name "$DISK" ESP)
+	[ -n "$a" ] && [ -n "$ESP" ] || return 1
+	if [ "$ROOT" = "$a" ]; then SLOT=a OTHER=b OTHERDEV=$b
+	elif [ -n "$b" ] && [ "$ROOT" = "$b" ]; then SLOT=b OTHER=a OTHERDEV=$a
+	else return 1; fi
+	return 0
+}
+
+esp_mount() {
+	grep -qs " $ESPMNT " /proc/mounts && return 0
+	mkdir -p "$ESPMNT"
+	grep -qs "^$ESP " /proc/mounts && { mount --bind "$(awk -v d="$ESP" '$1 == d { print $2; exit }' /proc/mounts)" "$ESPMNT"; return; }
+	mount -t vfat -o rw,umask=0077 "$ESP" "$ESPMNT"
+}
+esp_umount() { sync; umount "$ESPMNT" 2>/dev/null; }
+
+efi_ok() { [ -d /sys/firmware/efi ] && command -v efibootmgr >/dev/null 2>&1 && efibootmgr >/dev/null 2>&1; }
+# boot entry number of label $1 (hex, as efibootmgr prints it)
+efi_entry() { efibootmgr 2>/dev/null | sed -n "s/^Boot\([0-9A-Fa-f]\{4\}\)\*\? $1\$/\1/p; s/^Boot\([0-9A-Fa-f]\{4\}\)\*\? $1\t.*/\1/p" | head -n1; }
+# make sure "Moraine A"/"Moraine B" exist for this disk; keep BootOrder as it was
+efi_ensure() {   # slot
+	local l="Moraine $(echo "$1" | tr a-z A-Z)" order n
+	n=$(efi_entry "$l")
+	[ -n "$n" ] && { echo "$n"; return 0; }
+	order=$(efibootmgr 2>/dev/null | sed -n 's/^BootOrder: //p')
+	efibootmgr -q -c -d "$DISK" -p "$(partnum "$ESP")" -L "$l" -l "\\EFI\\moraine\\slot-$1.efi" >/dev/null 2>&1 || return 1
+	[ -n "$order" ] && efibootmgr -q -o "$order" >/dev/null 2>&1
+	efi_entry "$l"
+}
+
+# --------------------------------------------------------------- state
+setstate() {   # status message [progress]
+	mkdir -p "$RUN"
+	printf 'status=%s\nmessage=%s\nprogress=%s\nversion=%s\ntime=%s\n' \
+		"$1" "$2" "${3:-}" "${UPD_VERSION:-}" "$(date +%s)" > "$STATE.new" && mv -f "$STATE.new" "$STATE"
+	log "$1: $2"
+}
+
+# --------------------------------------------------------------- commands
+cmd_status() {
+	local trial=
+	printf 'version=%s\n' "$(current_version)"
+	if layout; then
+		printf 'layout=ab\nslot=%s\nroot=%s\nother=%s\n' "$SLOT" "$ROOT" "${OTHERDEV:-none}"
+		if esp_mount 2>/dev/null; then
+			[ -f "$ESPMNT/$TRIAL" ] && trial=$(tr '\n' ' ' < "$ESPMNT/$TRIAL")
+			[ -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi" ] && [ -n "${OTHERDEV:-}" ] &&
+				printf 'other_version=%s\n' "$(kv "$ESPMNT/$UKIDIR/slot-$OTHER.version" version)"
+			esp_umount
+		fi
+		printf 'trial=%s\n' "$trial"
+		efi_ok && echo "efi=yes" || echo "efi=no"
+	else
+		echo "layout=legacy"
+	fi
+	[ -f "$CHECK" ] && cat "$CHECK"
+	[ -f "$STATE" ] && sed 's/^/job_/' "$STATE"
+	return 0
+}
+
+cmd_check() {
+	local json tag url size sums pre
+	mkdir -p "${CHECK%/*}"
+	json=$(wget -q -T 30 -O - --header "Accept: application/vnd.github+json" \
+		"https://api.github.com/repos/$UPDATE_REPO/releases/latest" 2>/dev/null) ||
+		{ printf 'checked=%s\nlatest=\nerror=could not reach GitHub\n' "$(date +%s)" > "$CHECK"; cat "$CHECK"; return 1; }
+	tag=$(printf %s "$json" | jq -r '.tag_name // empty')
+	url=$(printf %s "$json" | jq -r --arg a "$UPDATE_ASSET" '.assets[] | select(.name == $a) | .browser_download_url' | head -n1)
+	size=$(printf %s "$json" | jq -r --arg a "$UPDATE_ASSET" '.assets[] | select(.name == $a) | .size' | head -n1)
+	sums=$(printf %s "$json" | jq -r '.assets[] | select(.name == "SHA256SUMS") | .browser_download_url' | head -n1)
+	{
+		printf 'checked=%s\nlatest=%s\nrepo=%s\n' "$(date +%s)" "${tag#v}" "$UPDATE_REPO"
+		printf 'asset_url=%s\nasset_size=%s\nsums_url=%s\n' "$url" "$size" "$sums"
+		if [ -z "$tag" ]; then echo "error=no release found"
+		elif [ -z "$url" ] || [ -z "$sums" ]; then echo "error=release ${tag#v} has no $UPDATE_ASSET (it can only be installed by reflashing)"
+		elif version_gt "$tag" "$(current_version)"; then echo "available=yes"
+		else echo "available=no"; fi
+	} > "$CHECK"
+	cat "$CHECK"
+}
+
+cmd_install() {   # [--force]
+	layout || die "this disk has the single-system layout of Moraine 0.8 and older; reflash it once with 0.9 or newer to get updates"
+	[ -n "${OTHERDEV:-}" ] || die "no second system slot yet (it is created on the first boot)"
+	[ -f "$STATE" ] && case $(kv "$STATE" status) in downloading|verifying|writing|configuring)
+		kill -0 "$(cat "$LOCK" 2>/dev/null)" 2>/dev/null && die "an update is already running" ;; esac
+	[ -f "$CHECK" ] && [ -n "$(kv "$CHECK" asset_url)" ] || cmd_check >/dev/null || die "could not check for updates"
+	[ -n "$(kv "$CHECK" asset_url)" ] || die "$(kv "$CHECK" error)"
+	if [ "$(kv "$CHECK" available)" != yes ] && [ "${1:-}" != --force ]; then
+		die "already up to date ($(current_version)); use --force to reinstall $(kv "$CHECK" latest)"
+	fi
+	mkdir -p "$RUN"
+	setstate starting "starting"
+	setsid "$0" job </dev/null >/dev/null 2>&1 &
+	echo "started; follow with: moraine-update status"
+}
+
+job_fail() { setstate failed "$1"; umount "$NEWMNT/proc" "$NEWMNT/sys" "$NEWMNT/dev" "$NEWMNT/boot/efi" "$NEWMNT" 2>/dev/null; esp_umount; rm -f "$LOCK"; exit 1; }
+
+cmd_job() {
+	echo $$ > "$LOCK"
+	layout || job_fail "unknown disk layout"
+	UPD_VERSION=$(kv "$CHECK" latest)
+	local url size sums file have free want sum line ids nr
+	url=$(kv "$CHECK" asset_url); size=$(kv "$CHECK" asset_size); sums=$(kv "$CHECK" sums_url)
+	file=$DL/$UPDATE_ASSET
+	mkdir -p "$DL" || job_fail "no data partition ($DATA)"
+
+	# 1. download (resumable), checksum, signature
+	free=$(df -Pk "$DL" | awk 'NR == 2 { print $4 * 1024 }')
+	[ "${free:-0}" -gt $(( ${size:-0} + 67108864 )) ] || job_fail "not enough space on the data partition for the download"
+	rm -f "$DL/SHA256SUMS" "$DL/SHA256SUMS.sig"
+	wget -q -T 60 -O "$DL/SHA256SUMS" "$sums" || job_fail "could not download SHA256SUMS"
+	want=$(awk -v a="$UPDATE_ASSET" '$2 == a || $2 == "*" a { print $1 }' "$DL/SHA256SUMS")
+	[ -n "$want" ] || job_fail "SHA256SUMS has no line for $UPDATE_ASSET"
+	if [ -f /etc/moraine/update-key.pem ]; then
+		wget -q -T 60 -O "$DL/SHA256SUMS.sig" "${sums%/*}/SHA256SUMS.sig" || job_fail "release is not signed (SHA256SUMS.sig missing)"
+		openssl dgst -sha256 -verify /etc/moraine/update-key.pem -signature "$DL/SHA256SUMS.sig" "$DL/SHA256SUMS" >/dev/null 2>&1 ||
+			job_fail "bad signature on SHA256SUMS"
+	fi
+	# a finished file from an earlier attempt is reused if its checksum fits
+	if [ -f "$file" ] && [ "$(sha256sum "$file" | cut -d' ' -f1)" = "$want" ]; then :
+	else
+		[ -f "$file" ] && [ "$(stat -c %s "$file")" -ge "${size:-0}" ] && rm -f "$file"
+		( wget -q -c -T 60 -O "$file" "$url" ) &
+		local w=$!
+		while kill -0 $w 2>/dev/null; do
+			have=$(stat -c %s "$file" 2>/dev/null || echo 0)
+			setstate downloading "downloading $UPDATE_ASSET" "$(( have * 100 / (${size:-1} + 1) ))"
+			sleep 2
+		done
+		wait $w || job_fail "download failed (it resumes if you start the update again)"
+		setstate verifying "checking the download"
+		[ "$(sha256sum "$file" | cut -d' ' -f1)" = "$want" ] || { rm -f "$file"; job_fail "checksum mismatch: download deleted"; }
+	fi
+
+	# 2. write the inactive slot
+	setstate writing "writing system slot $(echo "$OTHER" | tr a-z A-Z) ($OTHERDEV)" 0
+	grep -qs "^$OTHERDEV " /proc/mounts && job_fail "$OTHERDEV is mounted"
+	xzcat "$file" | dd of="$OTHERDEV" bs=4M conv=fsync 2>"$RUN/update.dd" ||
+		job_fail "writing $OTHERDEV failed: $(tail -n1 "$RUN/update.dd")"
+	e2fsck -fy "$OTHERDEV" >/dev/null 2>&1; [ $? -le 1 ] || job_fail "the written system does not check out (e2fsck)"
+	resize2fs "$OTHERDEV" >/dev/null 2>&1   # fill the slot if the image is smaller
+
+	# 3. its identity and our settings
+	setstate configuring "carrying settings over"
+	mkdir -p "$NEWMNT"
+	mount -t ext4 "$OTHERDEV" "$NEWMNT" || job_fail "cannot mount the new system"
+	[ -f "$NEWMNT$IDS" ] || job_fail "the image is not a Moraine system (no $IDS)"
+	nr=$(kv "$NEWMNT$IDS" ROOT_UUID)
+	if [ -z "$nr" ] || [ "$nr" = "$(kv "$IDS" ROOT_UUID)" ] || blkid | grep -v "^$OTHERDEV:" | grep -qF "UUID=\"$nr\""; then
+		# same build as a slot of this (or another) disk: a fresh UUID
+		umount "$NEWMNT"
+		local fresh
+		fresh=$(cat /proc/sys/kernel/random/uuid)
+		tune2fs -U "$fresh" "$OTHERDEV" >/dev/null 2>&1 || job_fail "could not give the new system its own UUID"
+		mount -t ext4 "$OTHERDEV" "$NEWMNT" || job_fail "cannot mount the new system"
+		sed -i "s/UUID=$nr /UUID=$fresh /; s/root=UUID=$nr/root=UUID=$fresh/" "$NEWMNT/etc/fstab" "$NEWMNT/etc/kernel/cmdline"
+		sed -i "s/^ROOT_UUID=.*/ROOT_UUID=$fresh/" "$NEWMNT$IDS"
+		nr=$fresh
+	fi
+	carry_over "$NEWMNT" || job_fail "could not carry the settings over"
+
+	# 4. its boot image, built by the new system itself (its kernel,
+	#    initramfs and the carried-over kernel command line)
+	setstate configuring "building the boot image"
+	mount -t proc proc "$NEWMNT/proc" && mount -t sysfs sys "$NEWMNT/sys" && mount --bind /dev "$NEWMNT/dev" ||
+		job_fail "cannot prepare the new system"
+	chroot "$NEWMNT" /usr/sbin/moraine-mkuki -o /tmp/moraine-update-uki.efi >"$RUN/update.mkuki" 2>&1 ||
+		job_fail "building the boot image failed: $(tail -n1 "$RUN/update.mkuki")"
+	esp_mount || job_fail "cannot mount the boot partition"
+	mkdir -p "$ESPMNT/$UKIDIR" "$ESPMNT/moraine"
+	cp "$NEWMNT/tmp/moraine-update-uki.efi" "$ESPMNT/$UKIDIR/slot-$OTHER.efi.new" &&
+		mv -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi.new" "$ESPMNT/$UKIDIR/slot-$OTHER.efi" || job_fail "no room on the boot partition"
+	printf 'version=%s\nroot=%s\n' "$UPD_VERSION" "$nr" > "$ESPMNT/$UKIDIR/slot-$OTHER.version"
+	# the running slot's UKI must exist as well, for the way back
+	[ -f "$ESPMNT/$UKIDIR/slot-$SLOT.efi" ] || cp "$ESPMNT/EFI/BOOT/BOOTX64.EFI" "$ESPMNT/$UKIDIR/slot-$SLOT.efi"
+	rm -f "$NEWMNT/tmp/moraine-update-uki.efi"
+	umount "$NEWMNT/proc" "$NEWMNT/sys" "$NEWMNT/dev"; sync; umount "$NEWMNT"
+
+	# 5. boot it once
+	arm_trial "$OTHER" "$UPD_VERSION" || job_fail "could not set up the trial boot"
+	esp_umount
+	rm -f "$file" "$LOCK"
+	setstate done "Moraine $UPD_VERSION is in slot $(echo "$OTHER" | tr a-z A-Z). Reboot to start it; if it doesn't come up, power-cycle and the current system boots again." 100
+}
+
+# The new slot boots once. BootNext when the firmware has it, else the new
+# UKI becomes the default boot file and the old one stays as previous.efi.
+arm_trial() {   # slot version   (ESP mounted)
+	local n mode
+	if efi_ok && efi_ensure a >/dev/null && efi_ensure b >/dev/null && n=$(efi_entry "Moraine $(echo "$1" | tr a-z A-Z)") &&
+	   [ -n "$n" ] && efibootmgr -q -n "$n" >/dev/null 2>&1; then
+		mode=bootnext
+	else
+		cp "$ESPMNT/EFI/BOOT/BOOTX64.EFI" "$ESPMNT/$UKIDIR/previous.efi" || return 1
+		cp "$ESPMNT/$UKIDIR/slot-$1.efi" "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" &&
+			mv -f "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" "$ESPMNT/EFI/BOOT/BOOTX64.EFI" || return 1
+		mode=direct
+	fi
+	printf 'slot=%s\nmode=%s\nversion=%s\nfrom=%s\nfrom_version=%s\n' "$1" "$mode" "$2" "$SLOT" "$(current_version)" > "$ESPMNT/$TRIAL"
+	sync
+	log "trial boot of slot $1 armed ($mode)"
+}
+
+# Settings from the running system into the new one ($1)
+carry_over() {
+	local n=$1 f
+	# /etc/moraine without the build's own identity files
+	for f in /etc/moraine/* /etc/moraine/.[!.]*; do
+		[ -e "$f" ] || continue
+		case ${f##*/} in image-ids|image-build) continue ;; esac
+		cp -a "$f" "$n/etc/moraine/" || return 1
+	done
+	for f in /etc/conf.d/llama-server /etc/conf.d/moraine-gtt /etc/conf.d/moraine-admin /etc/conf.d/dropbear \
+	         /etc/modprobe.d/bc250-40cu.conf /etc/modprobe.d/bc250-disable-cu.conf \
+	         /etc/cyan-skillfish-governor-smu/config.toml /etc/hostname /etc/hosts /etc/network/interfaces \
+	         /etc/timezone /etc/localtime; do
+		[ -e "$f" ] || continue
+		mkdir -p "$n${f%/*}"
+		cp -a "$f" "$n$f" || return 1
+	done
+	[ -d /etc/dropbear ] && { mkdir -p "$n/etc/dropbear"; cp -a /etc/dropbear/. "$n/etc/dropbear/"; }
+	[ -d /root/.ssh ] && { mkdir -p "$n/root/.ssh"; cp -a /root/.ssh/. "$n/root/.ssh/"; }
+	# passwords: the root line (other accounts come with the new system)
+	f=$(grep '^root:' /etc/shadow)
+	[ -n "$f" ] && sed -i "s|^root:.*|$f|" "$n/etc/shadow"
+	# services the user switched on or off (llama-server at boot)
+	if [ -e /etc/runlevels/default/llama-server ]; then ln -sf /etc/init.d/llama-server "$n/etc/runlevels/default/llama-server"
+	else rm -f "$n/etc/runlevels/default/llama-server"; fi
+	# the kernel command line stays the release's own (Moraine's settings
+	# are in the files above, not on it)
+	# this disk's ESP and data partition, not the build's
+	local e d ne nd
+	e=$(kv "$IDS" ESP_UUID); d=$(kv "$IDS" DATA_UUID)
+	ne=$(kv "$n$IDS" ESP_UUID); nd=$(kv "$n$IDS" DATA_UUID)
+	[ -n "$e" ] && [ -n "$ne" ] && sed -i "s/UUID=$ne /UUID=$e /" "$n/etc/fstab"
+	[ -n "$d" ] && [ -n "$nd" ] && sed -i "s/UUID=$nd /UUID=$d /" "$n/etc/fstab"
+	sed -i -e "s/^ESP_VOLID=.*/ESP_VOLID=$(kv "$IDS" ESP_VOLID)/" -e "s/^ESP_UUID=.*/ESP_UUID=$e/" \
+		-e "s/^DATA_UUID=.*/DATA_UUID=$d/" "$n$IDS"
+	# first-boot jobs already ran on this disk
+	mkdir -p "$n/var/lib/moraine"
+	for f in /var/lib/moraine/growroot.done; do [ -e "$f" ] && cp -a "$f" "$n$f"; done
+	return 0
+}
+
+# At boot (moraine-update-boot): finish or note a trial.
+cmd_boot_done() {
+	layout || return 0
+	esp_mount 2>/dev/null || return 0
+	local t=$ESPMNT/$TRIAL s mode v n
+	if [ -f "$t" ]; then
+		s=$(kv "$t" slot); mode=$(kv "$t" mode); v=$(kv "$t" version)
+		if [ "$s" = "$SLOT" ]; then
+			# the new system is up: make it the default
+			cp "$ESPMNT/$UKIDIR/slot-$SLOT.efi" "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" &&
+				mv -f "$ESPMNT/EFI/BOOT/BOOTX64.EFI.new" "$ESPMNT/EFI/BOOT/BOOTX64.EFI"
+			if [ "$mode" = bootnext ] && efi_ok; then
+				n=$(efi_entry "Moraine $(echo "$SLOT" | tr a-z A-Z)")
+				[ -n "$n" ] && efibootmgr -q -o "$n$(efibootmgr | sed -n 's/^BootOrder: //p' | tr ',' '\n' | grep -vix "$n" | sed 's/^/,/' | tr -d '\n')" >/dev/null 2>&1
+			fi
+			rm -f "$t"
+			printf 'result=ok\nversion=%s\ntime=%s\n' "$v" "$(date +%s)" > "$ESPMNT/moraine/update-last"
+			log "slot $SLOT ($v) booted: it is the default now"
+		else
+			# the firmware came back to the old system: the trial failed
+			rm -f "$t"
+			printf 'result=failed\nversion=%s\ntime=%s\n' "$v" "$(date +%s)" > "$ESPMNT/moraine/update-last"
+			log "slot $s ($v) did not come up; still on slot $SLOT"
+		fi
+	fi
+	# keep this slot's own UKI current (settings changes rebuild BOOTX64)
+	[ -f "$ESPMNT/$UKIDIR/slot-$SLOT.efi" ] || { mkdir -p "$ESPMNT/$UKIDIR"; cp "$ESPMNT/EFI/BOOT/BOOTX64.EFI" "$ESPMNT/$UKIDIR/slot-$SLOT.efi"; }
+	[ -f "$ESPMNT/$UKIDIR/slot-$SLOT.version" ] || printf 'version=%s\nroot=%s\n' "$(current_version)" "$(kv "$IDS" ROOT_UUID)" > "$ESPMNT/$UKIDIR/slot-$SLOT.version"
+	esp_umount
+	return 0
+}
+
+# Boot the other slot next (and keep it if it comes up)
+cmd_rollback() {
+	layout || die "this disk has the single-system layout (no second slot)"
+	esp_mount || die "cannot mount the boot partition"
+	[ -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi" ] || { esp_umount; die "slot $(echo "$OTHER" | tr a-z A-Z) has no system to go back to"; }
+	UPD_VERSION=$(kv "$ESPMNT/$UKIDIR/slot-$OTHER.version" version)
+	arm_trial "$OTHER" "$UPD_VERSION" || { esp_umount; die "could not set up the boot"; }
+	esp_umount
+	echo "slot $(echo "$OTHER" | tr a-z A-Z) (Moraine ${UPD_VERSION:-?}) boots next; reboot to switch"
+}
+
+case ${1:-status} in
+	status)    cmd_status ;;
+	check)     cmd_check ;;
+	install)   shift; cmd_install "$@" ;;
+	job)       cmd_job ;;
+	rollback)  cmd_rollback ;;
+	boot-done) cmd_boot_done ;;
+	log)       tail -n "${2:-40}" "$LOG" 2>/dev/null ;;
+	*) echo "usage: moraine-update status|check|install [--force]|rollback|log" >&2; exit 64 ;;
+esac

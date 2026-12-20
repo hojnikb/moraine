@@ -346,16 +346,20 @@ EOT
 
 # ------------------------------------------------- Hugging Face page ---
 # The model files QuarkStar / PreonStar are made for (lists from moraine-setup).
-engine_models_card() {   # q36|p36
+engine_models_card() {   # q36|p36|llama
 	local usb= list title
-	engine_installed "$1" || return 0
+	[ "$1" = llama ] || engine_installed "$1" || return 0
 	on_usb "$MODELS" && usb=1
-	if [ "$1" = p36 ]; then
+	if [ "$1" = llama ]; then
+		list=$LLAMA_MODELS
+		echo '<section class="card wide"><h2>llama.cpp-bc250 models</h2><p class="hint">Files for the special paths of the built-in llama.cpp (<a href="https://github.com/hojnikb/llama.cpp-bc250" target="_blank">llama.cpp-bc250</a>). <b>NemoChonk-Nano-95B-A7B</b> (Mistral 5 Nano, ~50 GB) runs in NVMe mode: its experts stay on the drive and stream into a GPU expert cache (the project measured 11.3 tokens/s balanced, 6.8 quality on one board). Put it on the M.2 NVMe drive. <b>Muse Glimmer 1.5 30B</b> fits in memory; its projector adds images and video. Any other GGUF from the Hugging Face search works too. Saved to /models.</p>'
+		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: NVMe-mode models (NemoChonk) read experts for every token and would be very slow from here.</div>'
+	elif [ "$1" = p36 ]; then
 		list=$P36_MODELS
 		echo '<section class="card wide"><h2>PreonStar models</h2><p class="hint">The files PreonStar is tuned for: Qwen4-35B-A3B in its own BCQ format (a folder, made with <a href="https://github.com/Trecto34/bcq-quant" target="_blank">bcq-quant</a>; the project measured ~1,200 tokens/s prefill and ~95 tokens/s generation, ~140 with MTP, on one BC-250), also as the ThinkingCap, abliterated and Unbound finetunes, or as APEX GGUFs (add the mtp-*.gguf for speculative decoding), Inkling 2 Mini as IsValorum APEX-I quants (~84 tokens/s), plus the Qwen3.6 / Qwen3.8 files it shares with QuarkStar. Other quants may not load in PreonStar (the GGUFs still work with llama.cpp). Qwen4 reads its 11 GB n-gram table from disk for every token: keep it on an NVMe/SATA SSD. Saved to /models.</p>'
 	else
 		list=$Q36_MODELS
-		echo '<section class="card wide"><h2>QuarkStar models</h2><p class="hint">The files the QuarkStar engine is built for. Other quants of these models may not load in QuarkStar (they still work with llama.cpp). Saved to /models. The Q4 and Flash Next files are bigger than memory and are <b>read from disk while generating</b> (SSD streaming): they need a fast NVMe/SATA SSD.</p>'
+		echo '<section class="card wide"><h2>QuarkStar models</h2><p class="hint">The files the QuarkStar engine is built for, now with Muse Glimmer 1.5 (with its DFlash2 draft head for speculative decoding, ~1.3x faster, and a disk-streamed vision projector). Other quants of these models may not load in QuarkStar (they still work with llama.cpp). Saved to /models. The Q4 and Flash Next files are bigger than memory and are <b>read from disk while generating</b> (SSD streaming): they need a fast NVMe/SATA SSD.</p>'
 		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: the SSD-streaming models (Q4, Flash Next) and Qwen4 (n-gram table read per token) would be very slow from here.</div>'
 	fi
 	echo '<table>'
@@ -364,7 +368,7 @@ engine_models_card() {   # q36|p36
 		if [ -e "$MODELS/$name" ]; then echo '<span class="ok">in /models</span>'
 		else
 			q="Download $(h "$name") ($size MiB) to /models?"
-			case $id in q4|flash|qw4|bcq*|q4nano|q4micro) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
+			case $id in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
 			printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="url-download"><input type="hidden" name="url" value="%s"><input type="hidden" name="name" value="%s"><input type="hidden" name="total" value="%s"><input type="hidden" name="dest" value="%s"><button class="p">Download</button></form>' \
 				"$SELF" "'$q'" "$(h "$url")" "$(h "$name")" "$((size * 1048576))" "$MODELS"
 		fi
@@ -395,6 +399,49 @@ EOT
 EOT
 }
 
+# System update card (moraine-update: A/B slots, GitHub releases)
+UPD=/usr/sbin/moraine-update
+upd_kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1; }
+update_card() {
+	[ -x "$UPD" ] || return 0
+	local st lay ver slot other latest avail err job jm jp trial checked
+	st=$("$UPD" status 2>/dev/null)
+	lay=$(upd_kv "$st" layout); ver=$(upd_kv "$st" version)
+	echo '<section class="card wide"><h2>System update</h2>'
+	if [ "$lay" != ab ]; then
+		printf '<p class="hint">Moraine %s on this disk uses the single-system layout of 0.8 and older, so updates can&#39;t be installed here. Reflash once with Moraine 0.9 or newer (copy /etc/moraine and your models off first); from then on updates install from this page.</p></section>\n' "$(h "$ver")"
+		return 0
+	fi
+	slot=$(upd_kv "$st" slot | tr a-z A-Z); other=$(upd_kv "$st" other_version)
+	latest=$(upd_kv "$st" latest); avail=$(upd_kv "$st" available); err=$(upd_kv "$st" error)
+	job=$(upd_kv "$st" job_status); jm=$(upd_kv "$st" job_message); jp=$(upd_kv "$st" job_progress)
+	trial=$(upd_kv "$st" trial); checked=$(upd_kv "$st" checked)
+	cat <<EOT
+<table>
+<tr><th>Running</th><td>Moraine $(h "$ver"), system slot $slot</td></tr>
+<tr><th>Other slot</th><td>$( [ -n "$other" ] && echo "Moraine $(h "$other")" || echo empty)</td></tr>
+<tr><th>Latest release</th><td>$( [ -n "$latest" ] && echo "Moraine $(h "$latest")$( [ "$avail" = yes ] && echo ' - <b class="ok">update available</b>' || echo ' - installed')" || echo 'not checked yet')$( [ -n "$checked" ] && printf ' <span class="hint">(checked %s)</span>' "$(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)")$( [ -n "$err" ] && printf '<br><span class="bad">%s</span>' "$(h "$err")")</td></tr>
+$( [ -n "$trial" ] && printf '<tr><th>Trial boot</th><td>%s</td></tr>' "$(h "$trial")")
+$( [ -n "$job" ] && printf '<tr><th>Update</th><td id="updjob">%s%s: %s</td></tr>' "$(h "$job")" "$( [ -n "$jp" ] && echo " $jp%")" "$(h "$jm")")
+</table>
+<div class="row">
+<form class="i" method="post"><input type="hidden" name="action" value="update-check"><button>Check for updates</button></form>
+EOT
+	case $job in downloading|verifying|writing|configuring|starting)
+		echo '<span class="hint">An update is running; this page refreshes.</span>' ;;
+	*)
+		[ "$avail" = yes ] && printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-install"><button class="p">Install Moraine %s</button></form>\n' \
+			"'Download Moraine $(h "$latest") and install it into the other system slot? The running system is not changed; a reboot starts the new one.'" "$(h "$latest")"
+		[ -n "$other" ] && printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-rollback"><button>Boot the other slot next (Moraine %s)</button></form>\n' \
+			"'Boot system slot with Moraine $(h "$other") on the next reboot?'" "$(h "$other")" ;;
+	esac
+	cat <<EOT
+</div>
+<p class="hint">Releases come from <a href="https://github.com/$(h "$(sed -n 's/^UPDATE_REPO=//p' /etc/moraine/update.conf 2>/dev/null)")/releases" target="_blank">GitHub</a>. An update goes into the second system slot, keeps your settings, profiles and models, and boots once; if it doesn't come up, power-cycle and the current system boots again.</p>
+</section>
+EOT
+}
+
 render_hf() {
 	render_head "Downloads & Uploads"
 	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
@@ -406,6 +453,7 @@ render_hf() {
 <button class="p" onclick="search()">Search</button></div>
 <div id="results"></div><div id="files"></div>
 </section>
+$(engine_models_card llama)
 $(engine_models_card q36)
 $(engine_models_card p36)
 $(prune_card)
@@ -563,13 +611,15 @@ form_to_state() {   # body
 	Q_MTP=$(field "$b" q_mtp); Q_SSD=$(field "$b" q_ssd); Q_WARM=$(field "$b" q_warm)
 	Q_SSDCACHE=$(field "$b" q_ssdcache); Q_PREFILL=$(field "$b" q_prefill)
 	Q_SESS=$(field "$b" q_sess); Q_KVDISK=$(field "$b" q_kvdisk)
+	M_PRESET=$(field "$b" preset); M_MOEWARM=$(field "$b" moewarm)
+	: "${M_PRESET:=balanced}" "${M_MOEWARM:=on}"
 }
 
 # Values of the engine that is not shown, kept as hidden fields so switching
 # engines back and forth in the editor doesn't lose them.
 hidden_llama() {
 	local i
-	for i in ub:M_UB np:M_NP lm:M_LM fa:M_FA reason:M_REASON ctxcp:M_CTXCP alias:M_ALIAS apikey:M_APIKEY temp:M_TEMP webui:M_WEBUI; do
+	for i in ub:M_UB np:M_NP lm:M_LM fa:M_FA reason:M_REASON ctxcp:M_CTXCP alias:M_ALIAS apikey:M_APIKEY temp:M_TEMP webui:M_WEBUI preset:M_PRESET moewarm:M_MOEWARM; do
 		printf '<input type="hidden" name="%s" value="%s">' "${i%%:*}" "$(h "$(eval "printf %s \"\$${i#*:}\"")")"
 	done
 	for i in $(adv_ids); do printf '<input type="hidden" name="adv_%s" value="%s">' "$i" "$(h "$(adv_get "$i")")"; done
@@ -597,8 +647,9 @@ validate_state() {
 		model_meta "$M_PATH"
 		if ! star_ok; then
 			if [ "$M_ENGINE" = p36 ]; then VERR="PreonStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini only)."
+			elif [ "$(q36_model_kind)" = nemochonk ]; then VERR="NemoChonk-Nano runs on llama.cpp (NVMe mode) only."
 			elif model_pruned; then VERR="QuarkStar can't run a pruned vocabulary: use llama.cpp or PreonStar."
-			else VERR="QuarkStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B and Inkling 2 Mini only)."; fi
+			else VERR="QuarkStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini only)."; fi
 			return
 		fi
 		q36_kv_valid "$M_KV" || { VERR="Invalid KV cache type for $(engine_label)."; return; }
@@ -607,6 +658,7 @@ validate_state() {
 		case $Q_SSD in on) case $(q36_model_kind):$M_ENGINE in moe:*|flash:*|qwen4:q36) ;; *) Q_SSD=off ;; esac ;; *) Q_SSD=off ;; esac
 		[ "$(q36_model_kind)" = inkling ] && Q_MTP=off
 		[ "$(q36_model_kind)" = qwen4 ] && ! qwen4_mtp_ok && Q_MTP=off
+		[ "$(q36_model_kind)" = muse ] && [ -z "$(muse_draft_for "$M_PATH")" ] && Q_MTP=off
 		case $Q_WARM in on) ;; *) Q_WARM=off ;; esac
 		[ -z "$Q_PREFILL" ] || { is_uint "$Q_PREFILL" && [ "$Q_PREFILL" -ge 64 ]; } || { VERR="Prefill chunk: a number of at least 64, or empty."; return; }
 		is_uint "${Q_SESS:-1}" && [ "${Q_SESS:-1}" -ge 1 ] && [ "${Q_SESS:-1}" -le 8 ] || { VERR="Sessions: 1-8."; return; }
@@ -625,6 +677,19 @@ validate_state() {
 		return
 	fi
 	M_ENGINE=llama
+	model_meta "$M_PATH"
+	if nvme_candidate; then
+		# NVMe mode: the preset sets KV, batch and context cap
+		# (the preset also sets the batch; the editor shows no fields for them)
+		M_NVME=on M_KV=q8_0/q8_0 M_NP=1 M_FA=on
+		{ is_uint "$M_UB" && [ "$M_UB" -ge 32 ]; } || M_UB=512
+		case $M_LM in dio|none|mmap) ;; *) M_LM=dio ;; esac
+		case $M_PRESET in fast|balanced|quality|quality-exact) ;; *) M_PRESET=balanced ;; esac
+		case $M_MOEWARM in on|off) ;; *) M_MOEWARM=on ;; esac
+		[ "$M_CTX" = 0 ] && M_CTX=auto
+	else
+		M_NVME=off
+	fi
 	case $M_KV in f16/f16|q8_0/q8_0|q8_0/q5_1|q8_0/q4_0|q4_0/q4_0|q5_1/q5_1) ;; *) VERR="Invalid KV cache type."; return ;; esac
 	[ "$M_CTX" = auto ] || { is_uint "$M_CTX" && [ "$M_CTX" -ge 512 ]; } || { VERR="Context: a number of at least 512, or Auto."; return; }
 	is_uint "$M_UB" && [ "$M_UB" -ge 32 ] || { VERR="Micro-batch must be a number of at least 32."; return; }
@@ -938,7 +1003,7 @@ EOF
 <option value="llama"$(sel "$M_ENGINE" llama)>llama.cpp - any GGUF, all options</option>
 $(star_ok q36 && echo "<option value=\"q36\"$(sel "$M_ENGINE" q36)>$( [ "$(q36_model_kind)" = flash ] && echo "QuarkStar - SSD streaming, the only practical option on one board" || echo "QuarkStar - built for this model family, faster")</option>")
 $(star_ok p36 && echo "<option value=\"p36\"$(sel "$M_ENGINE" p36)>PreonStar - QuarkStar fork, BC-250 tuned$( [ "$(q36_model_kind)" = inkling ] && echo ', fastest for Inkling')</option>")
-</select><p class="hint">QuarkStar and PreonStar are dedicated engines for a few model families (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini; QuarkStar also Flash Next; PreonStar also BCQ folders), tuned on the BC-250. Only the projects' release files are guaranteed to load; API keys on PreonStar (and in swap mode), no web chat. Alpha software.$( [ "$(q36_model_kind)" = qwen4 ] && echo ' Qwen4: PreonStar is the fastest (BCQ folders run only there); every engine reads the 11 GB n-gram table from disk per token, so keep the model on an SSD.')</p></div></div>
+</select><p class="hint">QuarkStar and PreonStar are dedicated engines for a few model families (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini; QuarkStar also Flash Next and Muse Glimmer 1.5; PreonStar also BCQ folders), tuned on the BC-250. Only the projects' release files are guaranteed to load; API keys on PreonStar (and in swap mode), no web chat. Alpha software.$( [ "$(q36_model_kind)" = qwen4 ] && echo ' Qwen4: PreonStar is the fastest (BCQ folders run only there); every engine reads the 11 GB n-gram table from disk per token, so keep the model on an SSD.')</p></div></div>
 EOF
 		else
 			echo '<input type="hidden" name="engine" value="llama">'
@@ -953,6 +1018,25 @@ EOF
 			render_q36_fields
 		else
 		hidden_q36
+		if nvme; then
+			printf '<input type="hidden" name="kv" value="q8_0/q8_0"><input type="hidden" name="np" value="1"><input type="hidden" name="ub" value="%s"><input type="hidden" name="lm" value="%s"><input type="hidden" name="fa" value="on">\n' "$(h "$M_UB")" "$(h "$M_LM")"
+			cat <<EOF
+<div class="msg">NVMe mode: this mixture-of-experts model ($(model_size_mib "$M_PATH") MiB) is bigger than the board's memory. llama.cpp-bc250 runs every layer on the GPU and reads the routed experts a token needs from the drive into a GPU expert cache, sized from the free memory at start.$(on_usb "$M_PATH" && echo ' <b>The model is on a USB drive: expect it to be several times slower than from the M.2 NVMe drive.</b>')</div>
+<div class="grid">
+<div><label>Preset</label><select name="preset">
+<option value="balanced"$(sel "$M_PRESET" balanced)>balanced - default, cached understudies for experts on disk</option>
+<option value="quality"$(sel "$M_PRESET" quality)>quality - closer to the full model, ~40% slower</option>
+<option value="quality-exact"$(sel "$M_PRESET" quality-exact)>quality-exact - the router's own experts, slowest</option>
+<option value="fast"$(sel "$M_PRESET" fast)>fast - 3 experts per token</option>
+</select><p class="hint">All keep the KV cache in q8_0. On the board: NemoChonk-Nano 11.3 / 6.8 / 3.7 tokens/s, Flash Next ~16 / 13.5 / 4.5 (balanced / quality / quality-exact).</p></div>
+<div><label>Context (tokens, 0 = preset cap)</label><input type="number" name="ctx" min="0" value="$( [ "$M_CTX" = auto ] && echo 0 || h "$M_CTX")"><p class="hint">The cap is 32K (64K for quality). More is honored, at the expert cache's expense.</p></div>
+<div><label>Warm start</label><select name="moewarm"><option value="on"$(sel "$M_MOEWARM" on)>on - reload last time's cached experts</option><option value="off"$(sel "$M_MOEWARM" off)>off</option></select><p class="hint">First reply ~14 instead of ~8.5 tokens/s; ~15 s longer start.</p></div>
+<div><label>Reasoning (thinking models)</label><select name="reason">
+<option value="auto"$(sel "$M_REASON" auto)>model default</option><option value="on"$(sel "$M_REASON" on)>always think</option><option value="off"$(sel "$M_REASON" off)>never think</option>
+</select></div>
+EOF
+		else
+		printf '<input type="hidden" name="preset" value="%s"><input type="hidden" name="moewarm" value="%s">\n' "$(h "$M_PRESET")" "$(h "$M_MOEWARM")"
 		cat <<EOF
 <div class="grid">
 <div><label>KV cache precision</label><select name="kv">
@@ -997,6 +1081,7 @@ EOF
 <div><label>Context checkpoints</label><input type="number" name="ctxcp" min="0" value="$(h "$M_CTXCP")" placeholder="32 (default)"><p class="hint">Sliding-window/hybrid model: checkpoints live in system RAM. Fewer = less RAM.</p></div>
 EOF
 		fi
+		fi   # nvme
 		cat <<EOF
 </div>
 <h2 style="margin-top:16px">Server</h2><div class="grid">
@@ -1028,6 +1113,13 @@ EOF
 		echo '</details>'
 		fi
 		# summary estimate
+		if nvme; then
+			cat <<EOF
+<h2 style="margin-top:16px">Memory</h2>
+<p class="hint">NVMe mode sizes itself: everything except the routed experts goes on the GPU, and the free memory left at start becomes the expert cache. The server log reports the cache size and its hit rate.</p>
+EOF
+		else
+		# summary estimate
 		if [ "$M_CTX" = auto ]; then kvs="auto"; tot="?"
 		else
 			kv=$(kv_mib "$M_CTX" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
@@ -1044,6 +1136,7 @@ $( [ "$mm" -gt 0 ] && printf '<tr><th>Vision projector</th><td>%s MiB</td></tr>'
 <tr><th>Total / GPU memory</th><td class="$cls"><b>$tot MiB</b> of $budget MiB$( [ "$cls" = bad ] && echo ' - will not fit')</td></tr></table>
 <p class="hint">Estimates; the server log shows the real allocations$( star && echo ' (QuarkStar/PreonStar: the "context buffers" line)')$( star && [ "$Q_SSD" = on ] && echo '. With SSD streaming only part of the weights stays in memory; the weights figure is a rough third of the file')$( star && [ "$(q36_model_kind)" = moe ] && [ "$Q_MTP" != on ] && [ "$MI_LAYERS" = 41 ] && echo '. The MTP head (~318 MiB) stays on disk unless speculative decoding is on'). Press "Update estimate" after changing settings.</p>
 EOF
+		fi
 	fi
 	cat <<EOF
 <div class="row" style="margin-top:14px">
@@ -1303,6 +1396,15 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		fi
 		( "$MS" cli "$action" > "/run/moraine/$action.txt" 2>&1 </dev/null & echo $! > "/run/moraine/$action.pid" )
 		redirect "$( [ "$action" = bench ] && echo 'Benchmark started (1-3 minutes; the server is stopped meanwhile)' || echo 'Drive speed test started')" system ;;
+	update-check)
+		"$UPD" check >/dev/null 2>&1
+		redirect "Checked GitHub for a new release" ;;
+	update-install)
+		if err=$("$UPD" install 2>&1); then redirect "Update started: it downloads and installs in the background"
+		else redirect "Update not started: $(printf %s "$err" | tail -n1)"; fi ;;
+	update-rollback)
+		if err=$("$UPD" rollback 2>&1); then redirect "$(printf %s "$err" | tail -n1)"
+		else redirect "Not changed: $(printf %s "$err" | tail -n1)"; fi ;;
 	reboot)
 		( sleep 2; reboot ) >/dev/null 2>&1 </dev/null &
 		redirect "Rebooting - this page comes back in about a minute" ;;
@@ -1416,6 +1518,8 @@ cat <<EOF
 </section>
 
 <section class="card wide"><h2>LLM server log (last 40 lines)</h2><pre>$(tail -n 40 "$LOG" 2>/dev/null | esc)</pre></section>
+
+$(update_card)
 
 <section class="card wide"><h2>System</h2>
 <div class="row"><form class="i" method="post" onsubmit="return confirm('Reboot the box?')"><input type="hidden" name="action" value="reboot"><button>Reboot</button></form></div>

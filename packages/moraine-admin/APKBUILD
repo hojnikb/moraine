@@ -1,10 +1,10 @@
 # Moraine admin web page: status, profiles, start/stop, mode, reboot.
 # busybox httpd + shell CGI; idles at a few hundred KB of RAM.
 pkgname=moraine-admin
-pkgver=1.8
-pkgrel=1
+pkgver=1.9
+pkgrel=0
 pkgdesc="Moraine admin web page (busybox httpd + CGI)"
-url="https://example.invalid/moraine"
+url="https://github.com/hojnikb/moraine"
 arch="noarch"
 license="MIT"
 depends="busybox-extras jq ssl_client moraine-base moraine-setup"
