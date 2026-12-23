@@ -18,16 +18,16 @@
 # Bumping: set _rev/_forkcommit to the fork's commit, _tag to its
 # patches/BASE, the Shaderc commits to that release's sources.json, and
 # reset sha512sums.
-_tag=b13539
-_rev=38.1
-_forkcommit=b20b2df4e7930b8731cde01b05162706115122da
+_tag=b13586
+_rev=41.5
+_forkcommit=9c819497efaf9bcc0db5b7882d7d9b850adfd798
 _shaderc=b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc
 _glslang=e1b562a8bed273a02f30b59b66a5d499793cede5
 _spirvtools=ef96ed763b43b59b33b31b362f09a02b729fa1c9
 _spirvheaders=04fd3caa1e8267e4d95c806cad901181728e1006
 
 pkgname=llama-cpp-vulkan
-pkgver=0.0.13539_p381   # ${_tag#b}, _p + _rev without the dot
+pkgver=0.0.13586_p415   # ${_tag#b}, _p + _rev without the dot
 pkgrel=0
 pkgdesc="llama.cpp-bc250 server (Vulkan, NVMe expert streaming) for the BC-250 inference appliance"
 url="https://github.com/hojnikb/llama.cpp-bc250"

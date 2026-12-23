@@ -3,6 +3,8 @@
 # moraine-download [-d DIR] url URL [NAME [TOTAL_BYTES]]
 # moraine-download [-d DIR] hfrepo REPO [NAME [TOTAL_BYTES]]
 # moraine-download prune SRC.gguf POLICY [KEEP_CHARS]
+# moraine-download copy MODEL        -> copy a model (all its parts, or a BCQ
+#                                       folder) from another drive to /models
 # moraine-download check-dir DIR     -> resolved directory, or an error
 # moraine-download list-dirs         -> suggested download folders
 #
@@ -18,6 +20,8 @@
 # "prune" is not a download but runs the same way (a background job with
 # a state file, cancel and retry): moraine-prune-vocab writes a copy of
 # SRC with a smaller vocabulary next to it, SRC-vocab-POLICY.gguf.
+#
+# "copy" is a background job like "prune".
 #
 # Progress for the UIs lives in /run/moraine/dl/<name>.state:
 #   name kind dir repo url total have rate eta status message pid started
@@ -61,9 +65,12 @@ list-dirs)
 	# /models and its subfolders, writable drives under /media and /mnt, /root
 	{
 		echo "$MODELS"
-		find "$MODELS" -mindepth 1 -maxdepth 2 -type d ! -name '.*' 2>/dev/null | sort
-		awk '$2 ~ "^/(media|mnt)/" && $4 ~ /(^|,)rw(,|$)/ { print $2 }' /proc/mounts | sort -u
-		echo /root
+		find "$MODELS" -mindepth 1 -maxdepth 2 -type d ! -name '.*' ! -path '*/.found/*' 2>/dev/null | sort
+		awk '$2 ~ "^/(media|mnt)/" && $4 ~ /(^|,)rw(,|$)/ { print $2 }' /proc/mounts | sort -u | while read -r d; do
+			[ -d "$d/models" ] && echo "$d/models"
+			echo "$d"
+		done
+		find /home -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort
 	} | while read -r d; do dest_resolve "$d" 2>/dev/null; done | awk '!seen[$0]++'
 	exit 0 ;;
 esac
@@ -139,6 +146,61 @@ if [ "$1" = prune ]; then
 	exit 0
 fi
 
+# -------------------------------------------------------------- copy ----
+if [ "$1" = copy ]; then
+	src=$2 kind=copy DIR=$MODELS
+	[ -e "$src" ] || die "no such model: $src"
+	name=$(basename "$src")
+	case $name in *[!A-Za-z0-9._+-]*|.*|'') die "bad file name: $name" ;; esac
+	case $(readlink -f "$src") in "$MODELS"/*) die "$name is in /models already" ;; esac
+	mkdir -p "$DL"
+	state="$DL/$name.state" started=$(date +%s) have=0 rate=0 eta= total=0 status=starting message= cpid=
+	setstate() {
+		status=$1; [ $# -gt 1 ] && message=$2
+		{
+			printf 'name=%s\nkind=copy\ndir=%s\nrepo=copy\nurl=%s\ntotal=%s\nhave=%s\n' "$name" "$DIR" "$src" "$total" "$have"
+			printf 'rate=%s\neta=%s\nstatus=%s\nmessage=%s\n' "$rate" "$eta" "$status" "$message"
+			printf 'pid=%s\nstarted=%s\nupdated=%s\na1=%s\na2=\n' "$$" "$started" "$(date +%s)" "$src"
+		} > "$state.tmp" && mv -f "$state.tmp" "$state"
+	}
+	[ -e "$DIR/$name" ] && { setstate failed "$name already exists in /models"; exit 1; }
+	# the files: shards, or everything in a BCQ folder
+	if [ -d "$src" ]; then files=$(cd "$src" && find -L . -type f | sed 's#^\./##'); from=$src to="$DIR/$name.download"
+	else
+		from=$(dirname "$src") to=$DIR
+		case $name in *-00001-of-*) files=$(cd "$from" && ls "${name%-00001-of-*}"-*-of-*) ;; *) files=$name ;; esac
+	fi
+	total=$(printf '%s\n' "$files" | while IFS= read -r f; do stat -L -c %s "$from/$f"; done | awk '{ t += $1 } END { printf "%.0f", t }')
+	free=$(df -Pk "$DIR" | awk 'NR == 2 { print $4 }')
+	[ $((total / 1024 + 1024)) -lt "${free:-0}" ] || { setstate failed "not enough space in /models: $((${free:-0} / 1024)) MiB free, $((total / 1048576)) MiB needed"; exit 1; }
+	trap 'kill "$cpid" 2>/dev/null; setstate cancelled "cancelled (what was copied is kept as .part)"; exit 1' TERM INT HUP
+	setstate copying
+	done_b=0 prev=0 prev_t=$(date +%s)
+	printf '%s\n' "$files" > "$DL/$name.files"
+	while IFS= read -r f; do
+		mkdir -p "$(dirname "$to/$f")"
+		cp -L "$from/$f" "$to/$f.part" & cpid=$!
+		while kill -0 $cpid 2>/dev/null; do
+			sleep 1 & wait $!
+			have=$((done_b + $(stat -c %s "$to/$f.part" 2>/dev/null || echo 0))) now=$(date +%s)
+			if [ "$now" -gt "$prev_t" ]; then
+				r=$(( (have - prev) / (now - prev_t) )); [ "$r" -lt 0 ] && r=0
+				if [ "$rate" -eq 0 ]; then rate=$r; else rate=$(( (rate * 7 + r * 3) / 10 )); fi
+				prev=$have prev_t=$now
+			fi
+			eta=; [ "$rate" -gt 0 ] && [ "$total" -gt "$have" ] && eta=$(( (total - have) / rate ))
+			setstate copying
+		done
+		wait $cpid || { setstate failed "copying $f failed (drive unplugged or full?)"; exit 1; }
+		mv -f "$to/$f.part" "$to/$f"; chmod 666 "$to/$f"
+		done_b=$((done_b + $(stat -c %s "$to/$f")))
+	done < "$DL/$name.files"
+	[ -d "$src" ] && { find "$to" -type d -exec chmod 777 {} +; mv "$to" "$DIR/$name"; }
+	have=$total eta=0
+	setstate done "copied to /models/$name"
+	exit 0
+fi
+
 DIR=$MODELS
 if [ "$1" = -d ]; then
 	DIR=$(dest_resolve "$2") || exit 64
@@ -180,7 +242,7 @@ url)
 	src=${path#*://}; src=${src%%/*}            # host, for the list
 	a1=$url
 	;;
-*) die "usage: moraine-download [-d DIR] hf REPO FILE [TOTAL] | [-d DIR] url URL [NAME] | [-d DIR] hfrepo REPO [NAME] | prune SRC POLICY [KEEP] | check-dir DIR | list-dirs" ;;
+*) die "usage: moraine-download [-d DIR] hf REPO FILE [TOTAL] | [-d DIR] url URL [NAME] | [-d DIR] hfrepo REPO [NAME] | prune SRC POLICY [KEEP] | copy MODEL | check-dir DIR | list-dirs" ;;
 esac
 case $name in ''|*[!A-Za-z0-9._+-]*|.*) die "bad file name: $name" ;; esac
 [ ${#name} -le 200 ] || die "file name too long"
@@ -235,14 +297,17 @@ esac
 if [ "$kind" = hfrepo ]; then
 	[ -e "$DIR/$name" ] && { setstate failed "$name already exists in $SHOWDIR"; exit 1; }
 	setstate starting "listing the files"
-	api="https://huggingface.co/api/models/$repo/tree/main"
+	api="https://huggingface.co/api/models/$repo/tree/main?recursive=true"
 	if [ -n "$use_token" ]; then
 		listing=$(wget -q -T 60 -O - --header "Authorization: Bearer $(cat "$TOKEN_FILE")" "$api" 2>/dev/null)
 	else
 		listing=$(wget -q -T 60 -O - "$api" 2>/dev/null)
 	fi
 	files=$(printf %s "$listing" | jq -r '.[] | select(.type == "file") | "\(.path)\t\(.lfs.size // .size)"' 2>/dev/null |
-		grep -v '^\.git' | grep -v '^[^	]*[^A-Za-z0-9._/	-]')
+		grep -v '^\.git' |
+		# not needed to run a BCQ pack: a second, 21 GB n-gram table in
+		# q8_0 with its manifest, and the repo page's own files
+		grep -vE '^(ple/ple_ngram_q8_0\.gguf|bcq\.q8_0\.json|README\.md|banner\.svg)	' | grep -v '^[^	]*[^A-Za-z0-9._/	-]')
 	[ -n "$files" ] || { setstate failed "could not list the files of $repo"; exit 1; }
 	rparts=$(printf '%s\n' "$files" | cut -f1 | tr '\n' ' ')
 	parts= ; for f in $rparts; do parts="$parts $name.download/$f"; done

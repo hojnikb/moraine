@@ -6,7 +6,7 @@
 #   <ESP>/moraine/llama-server.conf   -> /etc/conf.d/llama-server
 #   <ESP>/moraine/root-password       -> root password (file is deleted after)
 #   <ESP>/moraine/skip-llama          -> don't start llama-server this boot (safe
-#                                      mode after a model that doesn't fit;
+#                                      mode, e.g. after a bad setting;
 #                                      file is deleted after)
 #
 # Files are applied on every boot when present, so the ESP copy wins.

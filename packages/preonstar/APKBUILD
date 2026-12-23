@@ -10,8 +10,8 @@
 # Pinned to a commit: the project changes daily. Bumping: set _commit and
 # _date, put a `git archive --prefix=PreonStar-$_commit/` tarball in the
 # builder's distfiles (or let abuild fetch it), and reset sha512sums.
-_commit=c98deb8931f7851313a606c4e4b8cea0dc398c8f
-_date=20261219
+_commit=174d47767d7edb6e310e356ff9465756418b47d0
+_date=20261223
 
 pkgname=preonstar
 pkgver=0_git$_date

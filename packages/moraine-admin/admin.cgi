@@ -1,6 +1,8 @@
 #!/bin/sh
 # Moraine admin page. busybox httpd CGI, runs behind basic auth (user root).
-# Pages: status (default), profile editor (?page=profile), model upload.
+# Pages: dashboard (default), profile editor (?page=profile), models
+# (?page=hf), drives, hardware, system. The look is in ui.css (static, with
+# all the themes), the shared script in ui.js.
 # Profile logic comes from moraine-setup itself (sourced as a library), so
 # the page and the menu tool build profiles exactly the same way.
 
@@ -10,6 +12,7 @@ ACTLOG=/run/moraine/admin-action.log
 MODELS=/srv/models
 SELF=/cgi-bin/admin
 DLD=/usr/libexec/moraine/moraine-download
+UPD=/usr/sbin/moraine-update
 THEME_FILE=/etc/moraine/admin-theme
 
 # ---------------------------------------------------------------- lib ---
@@ -124,7 +127,7 @@ dest_picker() {   # id-prefix
 	printf '<div class="grid"><div><label>Save to</label><select name="dest" id="%s_dest" onchange="document.getElementById(&#39;%s_other&#39;).style.display = this.value === &#39;other&#39; ? &#39;&#39; : &#39;none&#39;">' "$1" "$1"
 	"$DLD" list-dirs 2>/dev/null | while read -r d; do
 		printf '<option value="%s">%s%s</option>' "$(h "$d")" "$(h "$(pretty_dir "$d")")" \
-			"$( [ "$d" = "$MODELS" ] && echo ' (models)')"
+			""
 	done
 	printf '<option value="other">Other folder...</option></select></div>'
 	printf '<div id="%s_other" style="display:none"><label>Folder (absolute path)</label><input type="text" name="other" id="%s_otherpath" placeholder="/media/usb1/stuff">' "$1" "$1"
@@ -136,11 +139,25 @@ dl_busy() {
 	local st=/run/moraine/dl/$1.state pid
 	[ -f "$st" ] || return 1
 	pid=$(kv "$st" pid)
-	case $(kv "$st" status) in downloading|starting|checking) [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null ;; *) return 1 ;; esac
+	case $(kv "$st" status) in downloading|starting|checking|pruning|copying) [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null ;; *) return 1 ;; esac
 }
 
 if [ "$REQUEST_METHOD" = GET ]; then
 	case $(field "$QUERY_STRING" api) in
+	ping)
+		json_head
+		printf '{"boot":"%s","version":"%s","slot":"%s"}\n' "$(cat /proc/sys/kernel/random/boot_id)" \
+			"$(sed -n 's/^VERSION_ID=//p' /etc/os-release)" "$("$UPD" status 2>/dev/null | sed -n 's/^slot=//p' | tr a-z A-Z)"
+		exit 0 ;;
+	update)
+		json_head
+		st=/run/moraine/update.state
+		printf '{"status":"%s","message":"%s","progress":%s}\n' "$(jstr "$(kv $st status)")" "$(jstr "$(kv $st message)")" "$(kv $st progress | grep -xE '[0-9]+' || echo 0)"
+		exit 0 ;;
+	find)
+		json_head
+		"$FINDER" state 2>/dev/null | awk -F= '{ v[$1] = $2 } END { printf "{\"running\":%s,\"count\":%d}\n", (v["running"] == "yes" ? "true" : "false"), v["count"] }'
+		exit 0 ;;
 	progress)
 		# model loading progress, written by llama-load-progress
 		f=/run/moraine/load-progress
@@ -169,9 +186,12 @@ if [ "$REQUEST_METHOD" = GET ]; then
 			esac
 			dd=$(kv "$st" dir); : "${dd:=$MODELS}"
 			have=0
-			for x in $dd/$pat $dd/$pat.part; do
-				[ -f "$x" ] && have=$((have + $(stat -c %s "$x")))
-			done
+			case $(kv "$st" kind) in
+			hfrepo|copy) have=$(kv "$st" have | tr -cd 0-9); : "${have:=0}" ;;   # many files: the job counts them
+			*)	for x in $dd/$pat $dd/$pat.part; do
+					[ -f "$x" ] && have=$((have + $(stat -c %s "$x")))
+				done ;;
+			esac
 			tot=$(kv "$st" total | tr -cd 0-9); rate=$(kv "$st" rate | tr -cd 0-9); eta=$(kv "$st" eta | tr -cd 0-9)
 			printf '%s{"name":"%s","dir":"%s","kind":"%s","repo":"%s","url":"%s","total":%s,"have":%s,"rate":%s,"eta":%s,"status":"%s","message":"%s","started":%s}' "$sep" \
 				"$(jstr "$nm")" "$(jstr "$(pretty_dir "$dd")")" "$(jstr "$(kv "$st" kind)")" "$(jstr "$(kv "$st" repo)")" "$(jstr "$(kv "$st" url)")" \
@@ -192,20 +212,20 @@ if [ "$REQUEST_METHOD" = GET ]; then
 	esac
 fi
 
-# -------------------------------------------------------- system page ---
-render_system() {
+# ------------------------------------------------------ hardware page ---
+render_hardware() {
 	local mode mask fmap total vram gtt res fixed pts i f v gmin gmax thr rec se sh w tag
-	render_head "System settings"
+	render_head "Hardware" "Compute units, clocks and the memory pool of the GPU."
 	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
 	mode=$(cu_mode_current); mask=",$(mask_current),"
 	fmap=$(factory_map)
 	cat <<EOT
 <main>
-<section class="card wide"><h2>GPU compute units</h2>
+<section class="card wide"><h2>Compute units</h2>
 <form method="post" action="$SELF">
 <input type="hidden" name="action" value="sys-cu">
-<p><label style="display:inline"><input type="radio" name="cumode" value="0"$(chk "$mode" 0)> Stock 24 CU (safe)</label> &nbsp;
-<label style="display:inline"><input type="radio" name="cumode" value="3"$(chk "$mode" 3)> 40 CU mode (all WGPs; more heat and power)</label></p>
+<div class="grid"><label class="pick"><input type="radio" name="cumode" value="0"$(chk "$mode" 0)><span><b>24 CU, stock</b><br><span class="hint">As the factory left it. Safe.</span></span></label>
+<label class="pick"><input type="radio" name="cumode" value="3"$(chk "$mode" 3)><span><b>40 CU mode</b><br><span class="hint">All of them. More speed, more heat, more power.</span></span></label></div>
 <p class="hint">Running now: $(dmesg 2>/dev/null | grep -o 'active_cu_number [0-9]*' | tail -n1 | awk '{print $2}') CUs, loaded mode $(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null). Changes apply after a reboot.</p>
 $( [ -n "$fmap" ] && printf '<pre>Factory layout (this boot):\n%s</pre>' "$(printf '%s' "$fmap" | esc)")
 <details$( [ "$mask" != ",," ] && echo ' open')><summary>Disable individual WGPs (boards whose unlocked units are unstable)</summary>
@@ -226,7 +246,7 @@ EOT
 </table></details>
 <div class="row"><button class="p">Save (reboot to apply)</button></div></form></section>
 
-<section class="card wide"><h2>GPU clocks &amp; voltage (governor)</h2>
+<section class="card wide"><h2>Clocks and voltage</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="sys-gov">
 <p class="hint">Voltage/frequency points; the governor interpolates between them. A single point means a fixed clock, like the stock board. Voltage must not drop as frequency rises; above 1000 mV is risky.</p>
 <table><tr><th>Frequency (MHz)</th><th>Voltage (mV)</th></tr>
@@ -261,47 +281,23 @@ EOT
 	vram=$(( $(cat "$dev/mem_info_vram_total" 2>/dev/null || echo 0) / 1048576 ))
 	gtt=$(( $(cat "$dev/mem_info_gtt_total" 2>/dev/null || echo 0) / 1048576 ))
 	cat <<EOT
-<section class="card"><h2>GPU memory pool (GTT)</h2>
+<section class="card wide"><h2>Memory pool for the GPU (GTT)</h2>
 <p class="hint">System RAM: $total MiB &middot; VRAM carve-out: $vram MiB &middot; GTT pool now: $gtt MiB. The pool is system RAM the GPU may use; the rest stays for Linux and the LLM server's CPU-side buffers.</p>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="sys-gtt">
-<label><input type="radio" name="gttmode" value="reserve"$( [ -z "$fixed" ] && echo ' checked')> RAM minus a reserve</label>
-<label><input type="radio" name="gttmode" value="fixed"$( [ -n "$fixed" ] && echo ' checked')> Fixed GTT size</label>
+<div class="grid"><label class="pick"><input type="radio" name="gttmode" value="reserve"$( [ -z "$fixed" ] && echo ' checked')> All RAM except a reserve for Linux</label>
+<label class="pick"><input type="radio" name="gttmode" value="fixed"$( [ -n "$fixed" ] && echo ' checked')> A fixed pool size</label></div>
 <label>MiB (reserve 256-8192, or fixed size)</label><input type="number" name="gttval" value="${fixed:-${res:-1024}}">
 <div class="row"><button class="p">Save (reboot to apply)</button></div></form></section>
 
-<section class="card"><h2>Password</h2>
-<form method="post" action="$SELF"><input type="hidden" name="action" value="sys-passwd">
-<p class="hint">Root password for SSH, the console and this page.</p>
-<label>New password</label><input type="password" name="pw1" autocomplete="new-password">
-<label>Repeat</label><input type="password" name="pw2" autocomplete="new-password">
-<div class="row"><button class="p">Change password</button></div></form></section>
-
-<section class="card wide" id="appearance"><h2>Appearance</h2>
-<form method="post" action="$SELF"><input type="hidden" name="action" value="sys-theme">
-<p class="hint">How this page looks, for everyone who opens it. Changes preview live; Save keeps them.</p>
-<div class="grid">
-<div><label>Theme</label><select name="theme" id="th_theme">$(theme_options)</select></div>
-<div><label>Font</label><select name="font" id="th_font">$(for f in "|theme default" "system|System sans-serif" "mono|Monospace" "serif|Serif" "rounded|Rounded"; do printf '<option value="%s"%s>%s</option>' "${f%%|*}" "$(sel "$(theme_get font)" "${f%%|*}")" "${f#*|}"; done)</select></div>
-<div><label>Text size (px)</label><input type="number" name="size" id="th_size" min="12" max="20" value="$(theme_get size | grep -E '^[0-9]+$' || echo 15)"></div>
-<div><label>Corner radius (px)</label><input type="number" name="radius" id="th_radius" min="0" max="20" value="$(theme_get radius)" placeholder="theme default"></div>
-<div><label>Page width</label><select name="width" id="th_width">$(for f in "normal|Normal (1000 px)" "wide|Wide (1400 px)" "full|Full window"; do printf '<option value="%s"%s>%s</option>' "${f%%|*}" "$(sel "$(theme_get width)" "${f%%|*}")" "${f#*|}"; done)</select></div>
-</div>
-<details$(grep -qE '^(bg|fg|card|mut|line|acc|accfg|ok|warn|off|bad)=#' "$THEME_FILE" 2>/dev/null && echo ' open')><summary>Customize colours</summary>
-<p class="hint">Tick a colour to override the theme's own. Unticked colours follow the theme.</p>
-<div class="grid">$(theme_color_inputs)</div></details>
-<div class="row"><button class="p">Save appearance</button>
-<button type="submit" name="reset" value="1" onclick="return confirm('Back to the automatic theme with no customization?')">Reset to defaults</button></div>
-</form></section>
-
-<section class="card wide"><h2>Tools</h2>
+<section class="card wide"><h2>Measure</h2>
 <div class="row">
 <form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="bench"><button>Benchmark active profile</button></form>
 <form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="speedtest"><button>Drive read-speed test</button></form>
 
 </div>
 <p class="hint">Benchmark with the active profile's settings: llama-bench (prompt 512 + generate 128 tokens) for llama.cpp profiles, q36-bench / p36-bench (2K and 4K context) for QuarkStar / PreonStar profiles. The LLM server is stopped while it runs.</p>
-<h2 style="margin-top:12px">Benchmark output</h2><pre id="job_bench">$(cat /run/moraine/bench.txt 2>/dev/null | esc)</pre>
-<h2 style="margin-top:12px">Drive speed output</h2><pre id="job_speedtest">$(cat /run/moraine/speedtest.txt 2>/dev/null | esc)</pre>
+<h3>Benchmark</h3><pre id="job_bench">$(cat /run/moraine/bench.txt 2>/dev/null | esc)</pre>
+<h3>Drive speed</h3><pre id="job_speedtest">$(cat /run/moraine/speedtest.txt 2>/dev/null | esc)</pre>
 </section>
 </main>
 <script>
@@ -314,34 +310,169 @@ async function poll(j) {
 	} catch (e) {}
 }
 poll('bench'); poll('speedtest');
-// Appearance: live preview of the theme form (saved only with "Save").
-const THEMES = $(themes_json);
-const FONTS = { system: '$(font_stack system)', mono: '$(font_stack mono)', serif: '$(font_stack serif)', rounded: '$(font_stack rounded)' };
-function themePreview() {
-	const r = document.documentElement.style, g = id => document.getElementById(id);
-	let t = g('th_theme').value;
-	if (t === 'auto') t = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-	const p = THEMES[t] || {};
-	for (const k of ['bg','fg','card','mut','line','acc','accfg','ok','warn','off','bad']) {
-		const c = g('thc_' + k), v = g('thv_' + k);
-		if (!c.checked) v.value = p[k] || v.value;
-		r.setProperty('--' + k, c.checked ? v.value : (p[k] || ''));
-	}
-	r.setProperty('color-scheme', p.scheme || '');
-	const f = g('th_font').value || (t === 'terminal' ? 'mono' : 'system');
-	r.setProperty('--font', FONTS[f]);
-	r.setProperty('--size', (g('th_size').value || 15) + 'px');
-	const rd = g('th_radius').value;
-	r.setProperty('--radius', (rd === '' ? (t === 'terminal' ? 0 : t === 'contrast' ? 4 : 10) : rd) + 'px');
-	r.setProperty('--width', { normal: '1000px', wide: '1400px', full: 'none' }[g('th_width').value]);
+</script></body></html>
+EOT
+	exit 0
 }
-document.getElementById('appearance').addEventListener('input', themePreview);
-document.getElementById('appearance').addEventListener('change', themePreview);
+
+# -------------------------------------------------------- system page ---
+render_system() {
+	local f
+	render_head "System" "Updates, how this page looks, the password and the power button."
+	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
+	cat <<EOT
+<main>
+$(update_card)
+<section class="card wide" id="appearance"><h2>Appearance</h2>
+<form method="post" action="$SELF"><input type="hidden" name="action" value="sys-theme">
+<p class="hint">For everyone who opens this page. Pick one to try it; Save keeps it.</p>
+<div class="themes">$(theme_tiles)</div>
+<details$(grep -qE '^(bg|fg|card|mut|line|acc|accfg|ok|warn|off|bad)=#|^(font|radius)=.|^size=1[^5]|^width=[wf]' "$THEME_FILE" 2>/dev/null && echo ' open')><summary>Fine-tune</summary>
+<div class="grid">
+<div><label>Font</label><select name="font" id="th_font">$(for f in "|the theme's own" "system|System sans-serif" "mono|Monospace" "serif|Serif" "rounded|Rounded"; do printf '<option value="%s"%s>%s</option>' "${f%%|*}" "$(sel "$(theme_get font)" "${f%%|*}")" "${f#*|}"; done)</select></div>
+<div><label>Text size (px)</label><input type="number" name="size" id="th_size" min="12" max="20" value="$(theme_get size | grep -E '^[0-9]+$' || echo 15)"></div>
+<div><label>Corner radius (px)</label><input type="number" name="radius" id="th_radius" min="0" max="20" value="$(theme_get radius)" placeholder="the theme's own"></div>
+<div><label>Page width</label><select name="width" id="th_width">$(for f in "normal|Normal" "wide|Wide" "full|Full window"; do printf '<option value="%s"%s>%s</option>' "${f%%|*}" "$(sel "$(theme_get width)" "${f%%|*}")" "${f#*|}"; done)</select></div>
+</div>
+<h3>Colours</h3><p class="hint">Tick a colour to replace the theme's.</p>
+<div class="grid">$(theme_color_inputs)</div></details>
+<div class="row"><button class="p">Save</button>
+<button type="submit" name="reset" value="1" onclick="return confirm('Back to the automatic theme, without changes?')">Reset</button></div>
+</form></section>
+<section class="card"><h2>Password</h2>
+<form method="post" action="$SELF"><input type="hidden" name="action" value="sys-passwd">
+<p class="hint">For root: SSH, the console and this page.$( [ -e /etc/moraine/default-password ] && echo ' <b class="warn">It is still the default. The whole network knows it by now.</b>')</p>
+<label>New password</label><input type="password" name="pw1" autocomplete="new-password">
+<label>Repeat</label><input type="password" name="pw2" autocomplete="new-password">
+<div class="row"><button class="p">Change password</button></div></form></section>
+<section class="card"><h2>Power</h2>
+<p class="hint">Up for $(up_time). Rebooting fixes everything except the prompt.</p>
+<div class="row"><form class="i" method="post" action="$SELF" onsubmit="return confirm('Reboot the box?')"><input type="hidden" name="action" value="reboot"><button>Reboot</button></form>
+<form class="i" method="post" action="$SELF" onsubmit="return confirm('Shut the board down? Only its power button can start it again.')"><input type="hidden" name="action" value="poweroff"><button>Shut down</button></form></div>
+<p class="hint">Everything here is also in <code>moraine-setup</code>, for those who prefer their menus in 80 columns.</p></section>
+</main>
+<script>
+const FONTS = { system: '$(font_stack system)', mono: '$(font_stack mono)', serif: '$(font_stack serif)', rounded: '$(font_stack rounded)' };
+const KEYS = ['bg','fg','card','mut','line','acc','accfg','ok','warn','off','bad'];
+// Live preview: the theme is an attribute, the fine-tuning inline properties
+function themePreview() {
+	const root = document.documentElement, g = id => document.getElementById(id), r = root.style;
+	root.dataset.theme = (document.querySelector('[name=theme]:checked') || {}).value || 'auto';
+	const set = (k, v) => v ? r.setProperty('--' + k, v) : r.removeProperty('--' + k);
+	for (const k of KEYS) {
+		const on = g('thc_' + k).checked;
+		if (!on) {
+			set(k, '');
+			// show the theme's own colour in the picker (alpha dropped)
+			const m = getComputedStyle(root).getPropertyValue('--' + k).trim().match(/^#([0-9a-f]{3,8})\$/i);
+			if (m) g('thv_' + k).value = '#' + (m[1].length < 6 ? [...m[1].slice(0, 3)].map(c => c + c).join('') : m[1].slice(0, 6));
+		} else set(k, g('thv_' + k).value);
+	}
+	set('font', FONTS[g('th_font').value]);
+	set('size', (g('th_size').value || 15) + 'px');
+	set('radius', g('th_radius').value === '' ? '' : g('th_radius').value + 'px');
+	set('width', { normal: '1080px', wide: '1440px', full: '100vw' }[g('th_width').value]);
+}
+const ap = document.getElementById('appearance');
 document.querySelectorAll('#appearance input[type=color]').forEach(e => e.addEventListener('input', () => { document.getElementById('thc_' + e.id.slice(4)).checked = true; }, true));
+ap.addEventListener('input', themePreview); ap.addEventListener('change', themePreview);
 themePreview();
 </script></body></html>
 EOT
 	exit 0
+}
+
+up_time() {
+	awk '{ d = int($1 / 86400); hh = int($1 % 86400 / 3600); m = int($1 % 3600 / 60)
+		printf "%s%dh %dm", (d ? d "d " : ""), hh, m }' /proc/uptime
+}
+
+# Shown while the box restarts; ui.js moves on when the boot id has changed.
+render_reboot() {
+	render_head "Rebooting" "Back in a minute or two."
+	cat <<EOT
+<main><section class="card wide" id="reboot" data-boot="$(cat /proc/sys/kernel/random/boot_id)"><h2>The board is restarting</h2>
+<progress></progress>
+<p class="hint">This page moves on by itself as soon as the box answers again. If a new version doesn't come up within five minutes, switch the power off and on: the previous system starts.</p>
+</section></main></body></html>
+EOT
+	exit 0
+}
+
+# -------------------------------------------------------- drives page ---
+render_drives() {
+	local auto=yes dev uuid label type bus size free mode mp note n
+	grep -qx AUTOMOUNT=no /etc/moraine/drives.conf 2>/dev/null && auto=no
+	"$DRIVES" mount >/dev/null 2>&1
+	render_head "Drives" "Other disks in the box, mounted under /media. Models on them just work."
+	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
+	echo '<main>'
+	"$DRIVES" list > "$TMP/drives" 2>/dev/null
+	while IFS="$(printf '\t')" read -r dev uuid label type bus size free mode mp note; do
+		[ "$label" = - ] && label=${dev#/dev/}
+		n=$(cut -f3 "$MODEL_INDEX" 2>/dev/null | grep -cF "$mp/"); [ "$mp" = - ] && n=0
+		printf '<section class="card"><h2>%s <span class="tag">%s</span> %s</h2><table>' "$(h "$label")" "$bus" \
+			"$(case $mode in rw) echo '<span class="tag ok">writable</span>' ;; ro) echo '<span class="tag">read-only</span>' ;; off) echo '<span class="tag">not mounted</span>' ;; *) echo '<span class="tag">trouble</span>' ;; esac)"
+		printf '<tr><th>Size</th><td>%s, %s%s</td></tr>' "$(hmib "$size")" "$type" "$(is_uint "$free" && echo ", $(hmib "$free") free")"
+		[ "$mp" = - ] || printf '<tr><th>Folder</th><td><code>%s</code></td></tr><tr><th>Models</th><td>%s</td></tr>' "$(h "$mp")" \
+			"$( [ "$n" -gt 0 ] && echo "<a href=\"$SELF?page=hf#Library\">$n found</a>" || echo "none found")"
+		[ "$note" = - ] || printf '<tr><th>Note</th><td class="warn">%s</td></tr>' "$(h "$note")"
+		echo '</table><div class="row">'
+		[ "$uuid" = - ] || for m in "ro|Read-only|" "rw|Allow writing|Let downloads and copies go to this drive?" "off|Unmount|Unmount this drive and leave it alone from now on?"; do
+			[ "${m%%|*}" = "$mode" ] && continue
+			[ "$mode" = off ] && [ "${m%%|*}" = ro ] && m="ro|Mount|"
+			q=${m##*|}; l=${m#*|}; l=${l%|*}
+			printf '<form class="i" method="post" action="%s"%s><input type="hidden" name="action" value="drive"><input type="hidden" name="uuid" value="%s"><input type="hidden" name="mode" value="%s"><button>%s</button></form>' \
+				"$SELF" "$( [ -n "$q" ] && printf ' onsubmit="return confirm(%s)"' "'$q'")" "$(h "$uuid")" "${m%%|*}" "$l"
+		done
+		echo '</div></section>'
+	done < "$TMP/drives"
+	[ -s "$TMP/drives" ] || echo '<section class="card wide empty"><b>Just the one disk</b>Plug in a USB drive or fit another SSD: it shows up here by itself, and any models on it in the library. Drives like company.</section>'
+	cat <<EOT
+<section class="card wide"><h2>This system's own disk</h2>
+<table><tr><th>Models and home folders</th><td>$(df -Pm "$MODELS" | awk 'NR == 2 { printf "%.1f GiB free of %.1f GiB", $4 / 1024, $2 / 1024 }')</td></tr>
+<tr><th>System slot</th><td>$(df -Pm / | awk 'NR == 2 { printf "%.1f GiB free of %.1f GiB", $4 / 1024, $2 / 1024 }')</td></tr></table>
+<p class="hint"><code>/models</code> and <code>/home</code> are on the big data partition and survive system updates.</p></section>
+<section class="card wide"><h2>Automatic mounting: $( [ $auto = yes ] && echo on || echo off)</h2>
+<p class="hint">New drives are mounted read-only at boot and when they are plugged in; nothing on them is changed until you allow it. Boot partitions and the system partitions of other Moraine disks are left alone.</p>
+<form class="row" method="post" action="$SELF"><input type="hidden" name="action" value="drive-auto"><button name="auto" value="$( [ $auto = yes ] && echo no || echo yes)">Turn $( [ $auto = yes ] && echo off || echo on)</button></form></section>
+</main></body></html>
+EOT
+	exit 0
+}
+
+# Everything that can be loaded, wherever it is, with what to do about it.
+library_card() {
+	local p size real src n=0 running place
+	running=$("$FINDER" state 2>/dev/null | sed -n 's/^running=//p')
+	list_models > "$TMP/lib"
+	# models under /root: found, but the engines can't read them there
+	awk -F'\t' '$3 ~ "^/root/" { print $1 "\t" $2 }' "$MODEL_INDEX" 2>/dev/null >> "$TMP/lib"
+	echo '<section class="card wide" data-tab="Library"><h2>Your models</h2>'
+	if [ ! -s "$TMP/lib" ]; then
+		echo '<div class="empty"><b>The shelf is empty</b>Get one under Download, or plug in a drive that has some. The board is patient; it used to wait for blocks.</div>'
+	else
+		echo '<table class="stack"><tr><th>Model</th><th>Size</th><th>Where</th><th></th></tr>'
+		while IFS="$(printf '\t')" read -r p size; do
+			real=$(readlink -f "$p"); src=$(awk -F'\t' -v p="$p" '$1 == p { print $4; exit }' "$MODEL_INDEX" 2>/dev/null)
+			place=$(place_of "$p")
+			case $src in ollama) place="$place, Ollama" ;; lmstudio) place="$place, LM Studio" ;; hf) place="$place, Hugging Face cache" ;; esac
+			printf '<tr><td><b>%s</b><br><span class="hint">%s</span></td><td style="white-space:nowrap">%s</td><td>%s</td><td class="act">' \
+				"$(h "$(model_label_bcq "$p")")" "$(h "$(pretty_dir "$(dirname "$real")")")" "$(hmib "$size")" "$(h "$place")"
+			case $real in "$MODELS"/*|/data/models/*) ;; *)
+				printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="model-copy"><input type="hidden" name="model" value="%s"><button>Copy to /models</button></form> ' \
+					"$SELF" "'Copy this model ($(hmib "$size")) to /models? The original stays.'" "$(h "$p")" ;;
+			esac
+			case $real in /root/*) ;; *) printf '<a class="btn p" href="%s?page=profile&amp;model=%s">New profile</a>' "$SELF" "$(h "$p")" ;; esac
+			echo '</td></tr>'
+		done < "$TMP/lib"
+		echo '</table>'
+	fi
+	cat <<EOT
+<form class="row" method="post" action="$SELF"><input type="hidden" name="action" value="find-scan"><button>Search all drives again</button>
+$( [ "$running" = yes ] && echo '<span class="hint" id="finding">Searching the drives ...</span>')</form>
+<p class="hint">/models, home folders and every mounted drive are searched, including the folders of LM Studio, Ollama and the Hugging Face cache. A model can run from where it is; the M.2 drive is the fastest place for one that streams.</p></section>
+EOT
 }
 
 # ------------------------------------------------- Hugging Face page ---
@@ -352,29 +483,29 @@ engine_models_card() {   # q36|p36|llama
 	on_usb "$MODELS" && usb=1
 	if [ "$1" = llama ]; then
 		list=$LLAMA_MODELS
-		echo '<section class="card wide"><h2>llama.cpp-bc250 models</h2><p class="hint">Files for the special paths of the built-in llama.cpp (<a href="https://github.com/hojnikb/llama.cpp-bc250" target="_blank">llama.cpp-bc250</a>). <b>NemoChonk-Nano-95B-A7B</b> (Mistral 5 Nano, ~50 GB) runs in NVMe mode: its experts stay on the drive and stream into a GPU expert cache (the project measured 11.3 tokens/s balanced, 6.8 quality on one board). Put it on the M.2 NVMe drive. <b>Muse Glimmer 1.5 30B</b> fits in memory; its projector adds images and video. Any other GGUF from the Hugging Face search works too. Saved to /models.</p>'
+		echo '<details open><summary>For llama.cpp: NemoChonk-Nano, Muse Glimmer 1.5</summary><p class="hint"><b>NemoChonk-Nano-95B-A7B</b> (Mistral 5 Nano) runs in NVMe mode: its experts stay on the drive and stream into a GPU expert cache. With the IQ3_XXS file <a href="https://github.com/hojnikb/llama.cpp-bc250" target="_blank">llama.cpp-bc250</a> measured 28 tokens/s balanced and 18-21 quality on one board (with a second copy on a USB drive, which it finds by itself). Put it on the M.2 drive. <b>Muse Glimmer 1.5 30B</b> stays in memory; its projector adds images and video.</p>'
 		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: NVMe-mode models (NemoChonk) read experts for every token and would be very slow from here.</div>'
 	elif [ "$1" = p36 ]; then
 		list=$P36_MODELS
-		echo '<section class="card wide"><h2>PreonStar models</h2><p class="hint">The files PreonStar is tuned for: Qwen4-35B-A3B in its own BCQ format (a folder, made with <a href="https://github.com/Trecto34/bcq-quant" target="_blank">bcq-quant</a>; the project measured ~1,200 tokens/s prefill and ~95 tokens/s generation, ~140 with MTP, on one BC-250), also as the ThinkingCap, abliterated and Unbound finetunes, or as APEX GGUFs (add the mtp-*.gguf for speculative decoding), Inkling 2 Mini as IsValorum APEX-I quants (~84 tokens/s), plus the Qwen3.6 / Qwen3.8 files it shares with QuarkStar. Other quants may not load in PreonStar (the GGUFs still work with llama.cpp). Qwen4 reads its 11 GB n-gram table from disk for every token: keep it on an NVMe/SATA SSD. Saved to /models.</p>'
+		echo '<details><summary>For PreonStar: Qwen4 BCQ, Inkling 2 Mini, Qwen3.x</summary><p class="hint">The files PreonStar is tuned for: Qwen4-35B-A3B and Inkling 2 Mini in its own BCQ format (a folder, made with <a href="https://github.com/Trecto34/bcq-quant" target="_blank">bcq-quant</a>; for Qwen4 the project measured ~1,000 tokens/s prefill and ~105 tokens/s generation, ~150 with MTP, on one BC-250), also as the ThinkingCap, abliterated and Unbound finetunes, or as APEX GGUFs (add the mtp-*.gguf for speculative decoding), Inkling 2 Mini as IsValorum APEX-I quants (~84 tokens/s), plus the Qwen3.6 / Qwen3.8 files it shares with QuarkStar. Other quants may not load in PreonStar (the GGUFs still work with llama.cpp). Qwen4 reads its 11 GB n-gram table from disk for every token: keep it on an NVMe/SATA SSD. Saved to /models.</p>'
 	else
 		list=$Q36_MODELS
-		echo '<section class="card wide"><h2>QuarkStar models</h2><p class="hint">The files the QuarkStar engine is built for, now with Muse Glimmer 1.5 (with its DFlash2 draft head for speculative decoding, ~1.3x faster, and a disk-streamed vision projector). Other quants of these models may not load in QuarkStar (they still work with llama.cpp). Saved to /models. The Q4 and Flash Next files are bigger than memory and are <b>read from disk while generating</b> (SSD streaming): they need a fast NVMe/SATA SSD.</p>'
+		echo '<details><summary>For QuarkStar: Qwen4, Muse Glimmer, Flash Next, Inkling, Qwen3.x</summary><p class="hint">The files the QuarkStar engine is built for, with Muse Glimmer 1.5 (with its DFlash2 draft head for speculative decoding, ~1.3x faster, and a disk-streamed vision projector). Other quants of these models may not load in QuarkStar (they still work with llama.cpp). Saved to /models. The Q4 and Flash Next files are <b>read from disk while generating</b> (SSD streaming): they want a fast NVMe/SATA SSD.</p>'
 		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: the SSD-streaming models (Q4, Flash Next) and Qwen4 (n-gram table read per token) would be very slow from here.</div>'
 	fi
-	echo '<table>'
+	echo '<table class="stack">'
 	printf '%s\n' "$list" | while IFS='|' read -r id url name size label; do
 		printf '<tr><td><b>%s</b><br><span class="hint">%s</span></td><td>%s MiB</td><td>' "$(h "$label")" "$(h "$name")" "$size"
 		if [ -e "$MODELS/$name" ]; then echo '<span class="ok">in /models</span>'
 		else
 			q="Download $(h "$name") ($size MiB) to /models?"
-			case $id in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
+			case $id in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud|ncom) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
 			printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="url-download"><input type="hidden" name="url" value="%s"><input type="hidden" name="name" value="%s"><input type="hidden" name="total" value="%s"><input type="hidden" name="dest" value="%s"><button class="p">Download</button></form>' \
 				"$SELF" "'$q'" "$(h "$url")" "$(h "$name")" "$((size * 1048576))" "$MODELS"
 		fi
 		echo '</td></tr>'
 	done
-	echo '</table></section>'
+	echo '</table></details>'
 }
 
 # Vocabulary pruning: a background job in the downloads list.
@@ -382,7 +513,7 @@ prune_card() {
 	[ -x /usr/bin/moraine-prune-vocab ] || return 0
 	local p size
 	cat <<EOT
-<section class="card wide"><h2>Shrink a model's vocabulary</h2>
+<section class="card wide" data-tab="Shrink"><h2>Shrink a model's vocabulary</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="prune">
 <p class="hint">Writes a copy of a model without the tokens your texts never need (most of a multilingual vocabulary is Chinese, Japanese, Korean, Cyrillic, Arabic...). The rows of the embedding and output tables are copied unchanged, no requantization; every other tensor is identical, and the result is checked. Qwen3.x: about half the vocabulary goes, ~300-400 MiB less GPU memory on the 27B (output layer) and a few percent faster generation. <b>english</b> keeps ASCII plus math, Greek, box drawing, units and currency; <b>latin</b> adds accented Latin letters (French, German, Slovenian &#269; &#353; &#382;...). Removed characters can still be written byte by byte, but the model was never trained that way: use a pruned model only for text in the kept scripts. Runs on llama.cpp and PreonStar; <b>QuarkStar refuses pruned files</b> (it has the vocabulary size built in). The new file goes next to the original (<code>NAME-vocab-POLICY.gguf</code>); the original is kept.</p>
 <div class="row"><select name="src" style="flex:1">
@@ -400,84 +531,97 @@ EOT
 }
 
 # System update card (moraine-update: A/B slots, GitHub releases)
-UPD=/usr/sbin/moraine-update
 upd_kv() { printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -n1; }
 update_card() {
 	[ -x "$UPD" ] || return 0
-	local st lay ver slot other latest avail err job jm jp trial checked
+	local st lay ver slot other latest avail err job jm trial checked last
 	st=$("$UPD" status 2>/dev/null)
 	lay=$(upd_kv "$st" layout); ver=$(upd_kv "$st" version)
-	echo '<section class="card wide"><h2>System update</h2>'
+	echo '<section class="card wide" id="update"><h2>System update</h2>'
 	if [ "$lay" != ab ]; then
 		printf '<p class="hint">Moraine %s on this disk uses the single-system layout of 0.8 and older, so updates can&#39;t be installed here. Reflash once with Moraine 0.9 or newer (copy /etc/moraine and your models off first); from then on updates install from this page.</p></section>\n' "$(h "$ver")"
 		return 0
 	fi
 	slot=$(upd_kv "$st" slot | tr a-z A-Z); other=$(upd_kv "$st" other_version)
 	latest=$(upd_kv "$st" latest); avail=$(upd_kv "$st" available); err=$(upd_kv "$st" error)
-	job=$(upd_kv "$st" job_status); jm=$(upd_kv "$st" job_message); jp=$(upd_kv "$st" job_progress)
+	job=$(upd_kv "$st" job_status); jm=$(upd_kv "$st" job_message)
 	trial=$(upd_kv "$st" trial); checked=$(upd_kv "$st" checked)
+	last=$(upd_kv "$st" last_result)
+	case $job:$last in
+	done:*) printf '<div class="msg"><b>Moraine %s is installed and waiting.</b> Reboot to start it.<div class="row"><form class="i" method="post" action="%s"><input type="hidden" name="action" value="reboot"><button class="p">Reboot into Moraine %s</button></form></div></div>' "$(h "$(upd_kv "$st" job_version)")" "$SELF" "$(h "$(upd_kv "$st" job_version)")" ;;
+	failed:*) printf '<div class="msg err">The update stopped: %s. Nothing on the running system was changed.</div>' "$(h "$jm")" ;;
+	*:failed) printf '<div class="msg err">Moraine %s was installed but did not come up, so the board went back to this system. Your data is fine; see <code>moraine-update log</code>.</div>' "$(h "$(upd_kv "$st" last_version)")" ;;
+	esac
 	cat <<EOT
+<div id="updjob" hidden><p id="updtxt"></p><progress id="updbar" max="100" value="0"></progress></div>
 <table>
-<tr><th>Running</th><td>Moraine $(h "$ver"), system slot $slot</td></tr>
-<tr><th>Other slot</th><td>$( [ -n "$other" ] && echo "Moraine $(h "$other")" || echo empty)</td></tr>
-<tr><th>Latest release</th><td>$( [ -n "$latest" ] && echo "Moraine $(h "$latest")$( [ "$avail" = yes ] && echo ' - <b class="ok">update available</b>' || echo ' - installed')" || echo 'not checked yet')$( [ -n "$checked" ] && printf ' <span class="hint">(checked %s)</span>' "$(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)")$( [ -n "$err" ] && printf '<br><span class="bad">%s</span>' "$(h "$err")")</td></tr>
-$( [ -n "$trial" ] && printf '<tr><th>Trial boot</th><td>%s</td></tr>' "$(h "$trial")")
-$( [ -n "$job" ] && printf '<tr><th>Update</th><td id="updjob">%s%s: %s</td></tr>' "$(h "$job")" "$( [ -n "$jp" ] && echo " $jp%")" "$(h "$jm")")
+<tr><th>Running</th><td><b>Moraine $(h "$ver")</b> in system slot $slot$( [ "$last" = ok ] && printf ' <span class="hint">(updated %s)</span>' "$(date -d "@$(upd_kv "$st" last_time)" '+%Y-%m-%d' 2>/dev/null)")</td></tr>
+<tr><th>Other slot</th><td>$( [ -n "$other" ] && echo "Moraine $(h "$other")" || echo 'empty, ready for the first update')</td></tr>
+<tr><th>Latest release</th><td>$( [ -n "$latest" ] && echo "Moraine $(h "$latest")$( [ "$avail" = yes ] && echo ' <span class="tag acc">new</span>' || echo ' <span class="tag ok">up to date</span>')" || echo 'not checked yet')$( [ -n "$checked" ] && printf ' <span class="hint">checked %s</span>' "$(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)")$( [ -n "$err" ] && printf '<br><span class="bad">%s</span>' "$(h "$err")")</td></tr>
+$( tv=$(printf %s "$trial" | sed -n 's/.*[ ]version=\([^ ]*\).*/\1/p')
+if [ -z "$trial" ]; then :
+elif [ "$(printf %s "$trial" | sed -n 's/^slot=\([ab]\).*/\1/p' | tr a-z A-Z)" = "$slot" ]; then echo '<tr><th>Trial start</th><td>this one; it becomes the default in a moment</td></tr>'
+else printf '<tr><th>Next boot</th><td>trial start of Moraine %s</td></tr>' "$(h "$tv")"; fi )
 </table>
 <div class="row">
-<form class="i" method="post"><input type="hidden" name="action" value="update-check"><button>Check for updates</button></form>
 EOT
-	case $job in downloading|verifying|writing|configuring|starting)
-		echo '<span class="hint">An update is running; this page refreshes.</span>' ;;
+	case $job in downloading|verifying|writing|configuring|starting) ;;
+	done) echo '<span class="hint">The LLM server and everything else keep running until you reboot.</span>' ;;
 	*)
-		[ "$avail" = yes ] && printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-install"><button class="p">Install Moraine %s</button></form>\n' \
-			"'Download Moraine $(h "$latest") and install it into the other system slot? The running system is not changed; a reboot starts the new one.'" "$(h "$latest")"
-		[ -n "$other" ] && printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-rollback"><button>Boot the other slot next (Moraine %s)</button></form>\n' \
-			"'Boot system slot with Moraine $(h "$other") on the next reboot?'" "$(h "$other")" ;;
+		[ "$avail" = yes ] && printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-install"><button class="p">Install Moraine %s</button></form>\n' \
+			"$SELF" "'Download Moraine $(h "$latest") and install it into the other system slot? The running system keeps running; a reboot starts the new one.'" "$(h "$latest")"
+		printf '<form class="i" method="post" action="%s"><input type="hidden" name="action" value="update-check"><button%s>Check for updates</button></form>\n' "$SELF" "$( [ "$avail" = yes ] || echo ' class="p"')"
+		# (not a system that just failed to start)
+		[ -n "$other" ] && [ "$last:$(upd_kv "$st" last_version)" != "failed:$other" ] && printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="update-rollback"><button>Switch to Moraine %s</button></form>\n' \
+			"$SELF" "'Start the other system slot (Moraine $(h "$other")) at the next reboot?'" "$(h "$other")" ;;
 	esac
 	cat <<EOT
 </div>
-<p class="hint">Releases come from <a href="https://github.com/$(h "$(sed -n 's/^UPDATE_REPO=//p' /etc/moraine/update.conf 2>/dev/null)")/releases" target="_blank">GitHub</a>. An update goes into the second system slot, keeps your settings, profiles and models, and boots once; if it doesn't come up, power-cycle and the current system boots again.</p>
+<p class="hint">Releases come from <a href="https://github.com/$(h "$(sed -n 's/^UPDATE_REPO=//p' /etc/moraine/update.conf 2>/dev/null)")/releases" target="_blank">GitHub</a> and are installed next to the running system, with your settings, profiles, models and home folders. The new one gets one trial start; if it doesn't come up, a power cycle brings this one back.</p>
 </section>
 EOT
 }
 
 render_hf() {
-	render_head "Downloads & Uploads"
+	render_head "Models" "$(df -Pm "$MODELS" 2>/dev/null | awk 'NR==2 { printf "%.1f GiB free in /models", $4 / 1024 }')"
 	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
 	cat <<EOT
+<div class="card" id="dlcard" style="margin-top:14px" hidden><h2>Downloads and copies</h2><div id="dls"></div>
+<form class="row" method="post" action="$SELF"><input type="hidden" name="action" value="hf-clear"><button>Clear finished</button><span class="hint">A failed download keeps its partial file: Retry resumes it, clearing deletes it.</span></form></div>
+<div class="tabs" data-tabs></div>
 <main>
-<section class="card wide"><h2>Download from Hugging Face</h2>
-<p class="hint">Search runs in your browser against the Hugging Face API; the download itself runs on this box, straight to /models (busybox wget, ~1-2 MB RAM, resumable). Free space: $(df -Pm "$MODELS" 2>/dev/null | awk 'NR==2 { print $4 " MiB" }'). The box needs internet access.</p>
+$(library_card)
+<section class="card wide" data-tab="Download"><h2>Recommended</h2>
+<p class="hint">Files the engines' authors tested on this board. Saved to /models.</p>
+$(engine_models_card llama)
+$(engine_models_card q36)
+$(engine_models_card p36)
+</section>
+<section class="card wide" data-tab="Download"><h2>Search Hugging Face</h2>
+<p class="hint">Your browser does the searching, the board does the lifting. Downloads run in the background and can be resumed.</p>
 <div class="row"><input type="text" id="q" placeholder="search, e.g. qwen3 8b, gemma 3, llama 3.2" style="flex:1" onkeydown="if(event.key==='Enter')search()">
 <button class="p" onclick="search()">Search</button></div>
 <div id="results"></div><div id="files"></div>
 </section>
-$(engine_models_card llama)
-$(engine_models_card q36)
-$(engine_models_card p36)
-$(prune_card)
-<section class="card wide"><h2>Download from a URL</h2>
+<section class="card wide" data-tab="Download"><h2>From a URL</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="url-download">
 <p class="hint">Any direct http(s) link: a model, a vision projector, a LoRA, a dataset, an ISO you forgot to grab before leaving the house. <b>.gguf</b> files get the extra treatment: a split model fetches its other parts from the same folder (give the link to <code>...-00001-of-0000N.gguf</code>), and the file is checked when it lands. Hugging Face page links (<code>/blob/</code>) are converted to download links, and the saved token is sent only to huggingface.co.</p>
 <div class="row"><input type="text" name="url" placeholder="https://example.com/files/model-Q4_K_M.gguf" style="flex:1" required></div>
 <div class="row"><input type="text" name="name" placeholder="save as (optional, default: name from the URL)" style="flex:1"></div>
 $(dest_picker url)
 <div class="row"><button class="p">Download</button></div></form></section>
-<section class="card wide"><h2>Downloads</h2><div id="dls"><p class="hint">No downloads.</p></div>
-<form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="hf-clear"><button>Clear finished</button></form>
-<p class="hint">A failed download keeps its partial file: <b>Retry</b> resumes where it stopped. Clearing the list deletes the partial files of failed and cancelled downloads.</p></section>
-<section class="card wide"><h2>Upload a file</h2>
+<section class="card wide" data-tab="Upload"><h2>Upload a file</h2>
 <p class="hint">From this browser to the box, straight to disk in 32 MiB pieces; keep this page open until it finishes. GGUF models uploaded to /models are checked and rejected if llama.cpp can't load them.</p>
 <div class="row"><input type="file" id="upfile"></div>
 $(dest_picker up)
 <div class="row"><button class="p" id="upbtn" onclick="upload()">Upload</button></div>
 <progress id="upbar" value="0" max="100" style="display:none"></progress><p class="hint" id="upmsg"></p>
 </section>
-<section class="card wide"><h2>Hugging Face access token (optional)</h2>
+<section class="card wide" data-tab="Download"><h2>Hugging Face access token (optional)</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="hf-token">
 <p class="hint">Needed only for gated or private models. Stored root-only on the box and used only for downloads. $( [ -s /etc/moraine/hf-token ] && echo '<b>A token is saved.</b>' || echo 'No token saved.') Leave empty and save to remove.</p>
 <input type="password" name="token" placeholder="hf_..." autocomplete="off"> <div class="row"><button>Save token</button></div></form></section>
+$(prune_card)
 </main>
 EOT
 	cat <<'EOT'
@@ -494,7 +638,7 @@ async function search() {
 	try {
 		const list = await (await fetch(H + '/api/models?filter=gguf&sort=downloads&limit=25&search=' + encodeURIComponent(q))).json();
 		if (!list.length) { r.innerHTML = '<p class="hint">Nothing found.</p>'; return; }
-		r.innerHTML = '<table><tr><th>Repository</th><th>Downloads</th><th></th></tr>' + list.map(m =>
+		r.innerHTML = '<table class="stack"><tr><th>Repository</th><th>Downloads</th><th></th></tr>' + list.map(m =>
 			'<tr><td>' + esc(m.id) + '</td><td>' + (m.downloads || 0).toLocaleString() + '</td><td><button onclick="files(\'' +
 			esc(m.id) + '\')">Files</button> <a href="' + H + '/' + esc(m.id) + '" target="_blank">page</a></td></tr>').join('') + '</table>';
 	} catch (e) { r.innerHTML = '<p class="bad">Search failed: ' + esc(e.message) + ' (is your browser online?)</p>'; }
@@ -518,8 +662,8 @@ async function files(repo) {
 			'</td><td>' + mib(groups[k].size) + '</td><td><button class="p" onclick="dl(\'' + esc(repo) + '\',\'' + esc(k) + '\',' + groups[k].size + ')">Download</button></td></tr>');
 		for (const x of mm) rows.push('<tr><td>' + esc(x.path) + ' <span class="hint">(vision projector)</span></td><td>' +
 			mib((x.lfs ? x.lfs.size : x.size) || 0) + '</td><td><button onclick="dl(\'' + esc(repo) + '\',\'' + esc(x.path) + '\',' + ((x.lfs ? x.lfs.size : x.size) || 0) + ')">Download</button></td></tr>');
-		f.innerHTML = '<h2 style="margin-top:14px">' + esc(repo) + '</h2>' + (rows.length ? '<table><tr><th>File</th><th>Size</th><th></th></tr>' + rows.join('') + '</table>' : '<p class="hint">No GGUF files in this repository.</p>') +
-			'<p class="hint">Pick a quant that fits: the file size is roughly the GPU memory the weights need, plus KV cache and compute buffers.</p>';
+		f.innerHTML = '<h3>' + esc(repo) + '</h3>' + (rows.length ? '<table class="stack"><tr><th>File</th><th>Size</th><th></th></tr>' + rows.join('') + '</table>' : '<p class="hint">No GGUF files in this repository.</p>') +
+			'<p class="hint">For most models the file size is roughly the GPU memory the weights need, plus KV cache and compute buffers. Mixture-of-experts models may be much bigger: their experts stream from the drive.</p>';
 	} catch (e) { f.innerHTML = '<p class="bad">' + esc(e.message) + '</p>'; }
 }
 function dl(repo, file, size) {
@@ -535,16 +679,16 @@ async function dls() {
 	try {
 		const a = await (await fetch('?api=downloads')).json();
 		const d = document.getElementById('dls');
-		if (!a.length) { d.innerHTML = '<p class="hint">No downloads.</p>'; }
-		else d.innerHTML = '<table>' + a.map(x => {
-			const run = x.status === 'downloading' || x.status === 'starting' || x.status === 'pruning';
+		document.getElementById('dlcard').hidden = !a.length;
+		if (a.length) d.innerHTML = '<table class="stack">' + a.map(x => {
+			const run = x.status === 'downloading' || x.status === 'starting' || x.status === 'pruning' || x.status === 'copying';
 			const pct = x.total ? Math.min(100, x.have * 100 / x.total) : 0;
 			let info = mib(x.have) + (x.total ? ' / ' + mib(x.total) + ' (' + pct.toFixed(1) + ' %)' : ' (size not known yet)');
 			if (run && x.rate > 0) info += '<br>' + (x.rate / 1048576).toFixed(1) + ' MiB/s' + (x.eta !== null ? ', about ' + dur(x.eta) + ' left' : '');
 			else if (x.status === 'done' && x.started) info += '<br>finished';
 			const bar = run && !x.total ? '<progress></progress>' : '<progress value="' + (x.status === 'done' ? 100 : pct) + '" max="100"></progress>';
 			const cls = x.status === 'done' ? 'ok' : run || x.status === 'checking' ? 'warn' : 'bad';
-			return '<tr><td><b>' + esc(x.name) + '</b><br><span class="hint">' + esc(x.kind === 'url' ? x.url : x.kind === 'prune' ? x.repo + ' from ' + x.url : x.repo) + '<br>&rarr; ' + esc(x.dir || '/models') + '</span></td><td style="width:45%">' + bar +
+			return '<tr><td><b>' + esc(x.name) + '</b><br><span class="hint">' + esc(x.kind === 'url' ? x.url : x.kind === 'copy' ? 'from ' + x.url : x.kind === 'prune' ? x.repo + ' from ' + x.url : x.repo) + '<br>&rarr; ' + esc(x.dir || '/models') + '</span></td><td style="width:45%">' + bar +
 				'<br><span class="hint">' + info + '</span></td><td class="' + cls + '">' + esc(x.status) + '<br><span class="hint">' + esc(x.message) + '</span></td><td>' +
 				(run ? post('dl-cancel', x.name) : (x.status === 'failed' || x.status === 'cancelled') ? post('dl-retry', x.name) : '') + '</td></tr>';
 		}).join('') + '</table>';
@@ -637,8 +781,8 @@ hidden_q36() {
 validate_state() {
 	VERR=
 	profile_valid_name "$P_NAME" || { VERR="Profile name: letters, digits, dot, dash, underscore (max 40)."; return; }
-	case $M_PATH in "$MODELS"/*.gguf|"$MODELS"/*.GGUF|/models/*.gguf|/media/*.gguf|/mnt/*.gguf) ;;
-		"$MODELS"/?*|/models/?*|/media/?*|/mnt/?*) is_bcq "$M_PATH" || { VERR="Choose a model."; return; } ;;
+	case $M_PATH in "$MODELS"/*.gguf|"$MODELS"/*.GGUF|/models/*.gguf|/media/*.[Gg][Gg][Uu][Ff]|/mnt/*.[Gg][Gg][Uu][Ff]|/home/*.[Gg][Gg][Uu][Ff]) ;;
+		"$MODELS"/?*|/models/?*|/media/?*|/mnt/?*|/home/?*) is_bcq "$M_PATH" || { VERR="Choose a model."; return; } ;;
 		*) VERR="Choose a model."; return ;; esac
 	case $M_PATH in *..*) VERR="Choose a model."; return ;; esac
 	model_exists "$M_PATH" || { VERR="Model file not found: $M_PATH"; return; }
@@ -684,7 +828,7 @@ validate_state() {
 		M_NVME=on M_KV=q8_0/q8_0 M_NP=1 M_FA=on
 		{ is_uint "$M_UB" && [ "$M_UB" -ge 32 ]; } || M_UB=512
 		case $M_LM in dio|none|mmap) ;; *) M_LM=dio ;; esac
-		case $M_PRESET in fast|balanced|quality|quality-exact) ;; *) M_PRESET=balanced ;; esac
+		case $M_PRESET in fast|balanced|quality|quality-fast|quality-exact) ;; *) M_PRESET=balanced ;; esac
 		case $M_MOEWARM in on|off) ;; *) M_MOEWARM=on ;; esac
 		[ "$M_CTX" = 0 ] && M_CTX=auto
 	else
@@ -738,16 +882,23 @@ save_profile() {   # activate(yes/no)
 # Saved in /etc/moraine/admin-theme (shared by every browser). A preset
 # gives the colours; custom values override single colours, font, size,
 # corner radius and page width.
-THEMES='auto|Automatic (follows your browser light/dark)|auto
-light|Moraine light|light|#f6f7f9|#1d2330|#ffffff|#667085|#e3e6ea|#2f6fdf|#ffffff|#12805c|#b25e00|#9aa1ab|#c0362c
-dark|Moraine dark|dark|#12151b|#e6e9ef|#1b2029|#98a1b0|#2b3240|#6ea0ff|#ffffff|#3ccf91|#f0a847|#6b7380|#ff6b5e
-glacier|Glacier (icy blue, dark)|dark|#0b1a24|#dcebf2|#12283a|#8aa8ba|#1f3b50|#4fc3d9|#06222b|#4ad09a|#f2b84b|#5f7a8c|#ff6f61
-till|Glacial till (warm stone, light)|light|#ece8e1|#2b2824|#f8f6f2|#756e64|#d9d2c6|#4f7a62|#ffffff|#2f7a4a|#a8641a|#9b948a|#b33b2e
-nord|Nord|dark|#2e3440|#eceff4|#3b4252|#a7b1c2|#4c566a|#88c0d0|#2e3440|#a3be8c|#ebcb8b|#7b8496|#bf616a
-solarized|Solarized dark|dark|#002b36|#93a1a1|#073642|#839496|#0e4552|#268bd2|#fdf6e3|#859900|#b58900|#586e75|#dc322f
-paper|Paper (sepia, light)|light|#f4ecd8|#3b3125|#fbf6ea|#7a6a55|#e0d3b8|#a0522d|#ffffff|#4d7a2e|#a0661a|#a3967f|#b03a2e
-terminal|Terminal (green phosphor)|dark|#000000|#33ff66|#040d06|#1fae46|#0f3a1a|#33ff66|#000000|#33ff66|#ffcc00|#1c6e33|#ff4444
-contrast|High contrast|dark|#000000|#ffffff|#000000|#e6e6e6|#ffffff|#ffd400|#000000|#00ff88|#ffd400|#bbbbbb|#ff5c5c'
+# name|label|note; the colours are in ui.css
+THEMES='auto|Automatic|light or dark, like your browser
+aurora|Aurora|northern lights, glass
+alpenglow|Alpenglow|last light on the ridge
+nightshift|Night shift|neon, 1986 or so
+obsidian|Obsidian|black glass, one lamp
+porcelain|Porcelain|white glaze, soft shadows
+blueprint|Blueprint|drawing paper
+glacier|Glacier|blue ice
+light|Moraine light|
+dark|Moraine dark|
+till|Glacial till|warm stone
+nord|Nord|
+solarized|Solarized|
+paper|Paper|sepia and serifs
+terminal|Terminal|green phosphor
+contrast|High contrast|'
 THEME_VARS='bg fg card mut line acc accfg ok warn off bad'
 
 theme_get() { sed -n "s/^$1=//p" "$THEME_FILE" 2>/dev/null | head -n1; }
@@ -760,44 +911,25 @@ font_stack() {
 		*)       echo 'system-ui,-apple-system,"Segoe UI",Roboto,sans-serif' ;;
 	esac
 }
-# CSS custom properties for a preset row
-theme_vars_css() {   # row
-	printf '%s\n' "$1" | awk -F'|' -v names="$THEME_VARS" '{
-		n = split(names, k, " ")
-		printf "color-scheme:%s;", $3
-		for (i = 1; i <= n; i++) printf "--%s:%s;", k[i], $(i + 3)
-	}'
-}
-theme_css() {
-	local t row v k font size rad width
-	t=$(theme_get THEME); [ -n "$(theme_row "${t:-auto}")" ] || t=auto
-	if [ "${t:-auto}" = auto ]; then
-		printf ':root{%s}\n' "$(theme_vars_css "$(theme_row light)")"
-		printf '@media (prefers-color-scheme:dark){:root{%s}}\n' "$(theme_vars_css "$(theme_row dark)")"
-	else
-		printf ':root{%s}\n' "$(theme_vars_css "$(theme_row "$t")")"
-	fi
-	# defaults that come with a preset
-	font=system rad=10
-	[ "$t" = terminal ] && font=mono rad=0
-	[ "$t" = contrast ] && rad=4
-	printf ':root{'
+# The saved fine-tuning, as inline properties of <html>
+theme_style() {
+	local v k
 	for k in $THEME_VARS; do
 		v=$(theme_get "$k")
 		case $v in '#'[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]) printf '%s' "--$k:$v;" ;; esac
 	done
-	v=$(theme_get font); [ -n "$v" ] && font=$v
-	size=$(theme_get size); is_uint "$size" && [ "$size" -ge 12 ] && [ "$size" -le 20 ] || size=15
-	v=$(theme_get radius); is_uint "$v" && [ "$v" -le 20 ] && rad=$v
-	case $(theme_get width) in wide) width=1400px ;; full) width=none ;; *) width=1000px ;; esac
-	printf '%s\n' "--font:$(font_stack "$font");--size:${size}px;--radius:${rad}px;--width:$width}"
+	v=$(theme_get font); [ -n "$v" ] && printf '%s' "--font:$(font_stack "$v" | tr '"' "'");"
+	v=$(theme_get size); is_uint "$v" && [ "$v" -ge 12 ] && [ "$v" -le 20 ] && printf '%s' "--size:${v}px;"
+	v=$(theme_get radius); is_uint "$v" && [ "$v" -le 20 ] && printf '%s' "--radius:${v}px;"
+	case $(theme_get width) in wide) printf '%s' '--width:1440px;' ;; full) printf '%s' '--width:100vw;' ;; esac
 }
-
-theme_options() {
-	local cur row
-	cur=$(theme_get THEME); : "${cur:=auto}"
-	printf '%s\n' "$THEMES" | while IFS='|' read -r n label rest; do
-		printf '<option value="%s"%s>%s</option>' "$n" "$(sel "$cur" "$n")" "$(h "$label")"
+theme_name() { local t; t=$(theme_get THEME); [ -n "$(theme_row "${t:-auto}")" ] && echo "${t:-auto}" || echo auto; }
+theme_tiles() {
+	local cur
+	cur=$(theme_name)
+	printf '%s\n' "$THEMES" | while IFS='|' read -r n label note; do
+		printf '<label><input type="radio" name="theme" value="%s"%s><span data-theme="%s"></span></label>' "$n" "$(chk "$cur" "$n")" "$n" |
+			sed "s#</label>#<div class=\"tn\"><b>$(h "$label")</b><small>$(h "$note")</small></div></label>#"
 	done
 }
 theme_color_inputs() {
@@ -813,58 +945,27 @@ theme_color_inputs() {
 			"$k" "$k" "$( [ -n "$v" ] && echo ' checked')" "$label" "$k" "$k" "${v:-#000000}"
 	done
 }
-# Presets as JSON for the live preview on the settings page.
-themes_json() {
-	printf '%s\n' "$THEMES" | awk -F'|' -v names="$THEME_VARS" 'BEGIN { n = split(names, k, " "); printf "{" }
-		{ printf "%s\"%s\":{\"scheme\":\"%s\"", (NR > 1 ? "," : ""), $1, $3
-		  for (i = 1; i <= n; i++) if ($(i + 3) != "") printf ",\"%s\":\"%s\"", k[i], $(i + 3)
-		  printf "}" }
-		END { printf "}" }'
-}
-
-navcur() {   # highlight the current tab
+navcur() {   # highlight the current page
 	local p
 	p=$(field "$QUERY_STRING" page); case $p in ''|profile) p=status ;; esac
-	[ "$p" = "$1" ] && echo ' cur'
+	[ "$p" = "$1" ] && echo ' cur" aria-current="page'
 }
 
-render_head() {   # title
+render_head() {   # title [subtitle]
+	local ver
+	ver=$(sed -n 's/^VERSION_ID=//p' /etc/os-release)
 	printf 'Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
 	cat <<EOF
 <!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en" data-theme="$(theme_name)" style="$(theme_style)"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>$(h "$1") - Moraine</title>
-<style>
-$(theme_css)
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:var(--size)/1.45 var(--font)}
-header{padding:18px 20px 6px;max-width:var(--width);margin:auto}h1{margin:0;font-size:1.45em}h1 small{color:var(--mut);font-weight:400;font-size:.93em}
-h1 a{color:inherit;text-decoration:none}.quip{color:var(--mut);font-style:italic;margin:4px 0 0}
-main{max-width:var(--width);margin:auto;padding:8px 20px 30px;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(310px,1fr))}
-.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:14px 16px}.wide{grid-column:1/-1}
-h2{margin:0 0 10px;font-size:1em;text-transform:uppercase;letter-spacing:.04em;color:var(--mut)}
-table{width:100%;border-collapse:collapse}td,th{padding:5px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}th{color:var(--mut);font-weight:500}
-.ok{color:var(--ok)}.warn{color:var(--warn)}.off{color:var(--off)}.bad{color:var(--bad)}
-.bar{height:8px;background:var(--line);border-radius:4px;overflow:hidden;margin-top:3px}.bar i{display:block;height:100%;background:var(--acc)}
-button,.btn{font:inherit;padding:6px 12px;border-radius:calc(var(--radius) * .7);border:1px solid var(--line);background:var(--bg);color:var(--fg);cursor:pointer;text-decoration:none;display:inline-block}
-button.p,.btn.p{background:var(--acc);border-color:var(--acc);color:var(--accfg)}button:hover,.btn:hover{filter:brightness(1.08)}
-.btn.cur{border-color:var(--acc);box-shadow:inset 0 -2px 0 var(--acc)}
-form.i{display:inline}.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:center}
-.msg{max-width:calc(var(--width) - 40px);margin:10px auto 0;padding:10px 14px;border-radius:calc(var(--radius) * .8);background:var(--card);border:1px solid var(--acc)}
-.err{border-color:var(--bad)}
-pre{margin:0;max-height:320px;overflow:auto;font:12px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap}
-a{color:var(--acc)}input,select{font:inherit;padding:5px 7px;border-radius:calc(var(--radius) * .6);border:1px solid var(--line);background:var(--bg);color:var(--fg);max-width:100%}
-input[type=text],input[type=number],select{width:100%}input[type=color]{width:46px;height:30px;padding:2px;vertical-align:middle}
-label{display:block;font-size:.87em;color:var(--mut);margin-top:8px}
-.grid{display:grid;gap:4px 14px;grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}
-.hint{font-size:.83em;color:var(--mut);margin:2px 0 0}details{margin-top:6px}summary{cursor:pointer;color:var(--acc)}
-.adv{border-top:1px solid var(--line);padding:8px 0}.adv b{font-weight:600}
-progress{width:100%;height:14px;accent-color:var(--acc)}input[type=radio],input[type=checkbox]{accent-color:var(--acc)}
-.swatch{display:inline-block;width:14px;height:14px;border-radius:3px;border:1px solid var(--line);vertical-align:middle;margin-right:2px}
-</style></head><body>
-<header><h1><a href="$SELF">Moraine</a> <small>$(h "$(. /etc/os-release 2>/dev/null; echo "$PRETTY_NAME")") &middot; $(hostname | esc)</small></h1>
-<p class="quip">$(h "$(cat /run/moraine/quip 2>/dev/null)")</p>
-<nav class="row"><a class="btn$(navcur status)" href="$SELF">Status &amp; profiles</a><a class="btn$(navcur system)" href="$SELF?page=system">System settings</a><a class="btn$(navcur hf)" href="$SELF?page=hf">Downloads &amp; Uploads</a></nav></header>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 34 34'%3E%3Cpath fill='%2338a3c8' d='M2 27 12 8l6 10 4-6 10 15z'/%3E%3Ccircle fill='%23f0a847' cx='25.500' cy='7' r='3.200'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/ui.css?v=$ver"><script defer src="/ui.js?v=$ver"></script></head><body>
+<header class="side"><a class="brand" href="$SELF"><span>Moraine<small>$(h "$ver") on $(hostname | esc)</small></span></a>
+<nav><a class="n-home$(navcur status)" href="$SELF">Dashboard</a><a class="n-models$(navcur hf)" href="$SELF?page=hf">Models</a><a class="n-drives$(navcur drives)" href="$SELF?page=drives">Drives</a><a class="n-hw$(navcur hardware)" href="$SELF?page=hardware">Hardware</a><a class="n-sys$(navcur system)" href="$SELF?page=system">System$(grep -qx available=yes /var/lib/moraine/update-check 2>/dev/null && echo '<b>update</b>')</a></nav>
+<p class="quip">$(h "$(cat /run/moraine/quip 2>/dev/null)")</p></header>
+<div class="page"><div class="top"><h1>$(h "$1")</h1>$( [ -n "$2" ] && printf '<p>%s</p>' "$(h "$2")")</div>
 EOF
 }
 
@@ -885,7 +986,7 @@ render_q36_fields() {
 <option value="f16/q8_0"$(sel "$M_KV" f16/q8_0)>f16 / q8_0</option>
 <option value="f16/f16"$(sel "$M_KV" f16/f16)>f16 / f16 - full</option>
 <option value="q4_0/q4_0"$(sel "$M_KV" q4_0/q4_0)>q4_0 / q4_0 - smallest</option>
-</select><p class="hint">$( [ -n "$ink" ] && echo "Only 8 of Inkling's 48 looped layers keep a full-length KV cache (the rest use a 1024-token window), so long contexts stay small." || echo "Only every 4th layer keeps a KV cache, so even long contexts stay small.")</p></div>
+</select><p class="hint">$( [ -n "$ink" ] && echo "Only 8 of Inkling's 48 looped layers keep a full-length KV cache (the rest use a 1024-token window), so long contexts stay small." || { [ "$(q36_model_kind)" = muse ] && echo "39 of Muse Glimmer's 52 layers use a 2048-token window, so long contexts stay small." || echo "Only every 4th layer keeps a KV cache, so even long contexts stay small."; })</p></div>
 <div><label>Context length (tokens)</label><select name="ctx">
 EOF
 	if [ -n "$flash" ]; then
@@ -901,7 +1002,7 @@ EOF
 <input type="hidden" name="q_mtp" value="off"><input type="hidden" name="q_ssd" value="on"><input type="hidden" name="q_ssdcache" value="">
 <input type="hidden" name="q_sess" value="1"><input type="hidden" name="q_prefill" value=""><input type="hidden" name="q_warm" value="off"><input type="hidden" name="q_kvdisk" value="">
 <p class="hint"><b>Qwen3.8 Flash Next</b> runs with fixed settings on one board: SSD streaming (22 GB of transformer weights and 28.8 GB of n-gram tables are read from disk for every token), no speculative decoding, no image input, no disk KV cache. The project measured ~2.4 tokens/s on one BC-250 with a fast NVMe SSD and recommends two boards.</p>
-<h2 style="margin-top:16px">Server</h2><div class="grid">
+<h2 style="margin-top:20px">Server</h2><div class="grid">
 <div><label>Port</label><input type="number" name="port" min="1" max="65535" value="$(h "$M_PORT")"></div>
 <div><label>Extra args ($(engine_bin), advanced)</label><input type="text" name="extra" value="$(h "$M_EXTRA")"></div>
 </div>
@@ -913,19 +1014,20 @@ EOF
 	for ctx in 4096 8192 16384 32768 49152 65536 98304 131072 196608 262144; do
 		[ "$ctx" -gt "${MI_CTX:-262144}" ] && break
 		kv=$(kv_mib "$ctx" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
-		if [ "$kv" -le "$avail" ]; then fit="fits"; else fit="TOO BIG"; fi
+		if [ "$kv" -le "$avail" ]; then fit="fits"; else fit="over budget"; fi
 		[ "$ctx" = "$M_CTX" ] && found=1
 		printf '<option value="%s"%s>%s - KV %s MiB - %s</option>\n' "$ctx" "$(sel "$ctx" "$M_CTX")" "$ctx" "$kv" "$fit"
 	done
 	custom=; [ -z "$found" ] && custom=$M_CTX
 	cat <<EOF
 <option value="custom"$( [ -n "$custom" ] && echo ' selected')>Custom...</option>
-</select><input type="number" name="ctx_custom" min="512" placeholder="custom size" value="$custom" style="margin-top:4px">$( [ -z "$ink" ] && echo '<p class="hint">"Think Max" requests need at least 98304.</p>')</div>
+</select><input type="number" name="ctx_custom" min="512" placeholder="custom size" value="$custom" style="margin-top:4px">$( [ -z "$ink" ] && [ "$(q36_model_kind)" != muse ] && echo '<p class="hint">"Think Max" requests need at least 98304.</p>')</div>
 $( if [ -n "$ink" ]; then echo '<input type="hidden" name="q_mtp" value="off">'; else cat <<EOM
 <div><label>Speculative decoding (MTP)</label><select name="q_mtp"><option value="off"$(sel "$Q_MTP" off)>off</option><option value="on"$(sel "$Q_MTP" on)>on - faster replies</option></select><p class="hint">$( if [ "$(q36_model_kind)" = qwen4 ]; then
 	if [ -n "$MI_BCQ" ]; then echo "Uses the BCQ folder's mtp.safetensors (draft 5, PreonStar's setting)."
 	elif [ "$M_ENGINE" = p36 ]; then m=$(mtp_for "$M_PATH"); [ -n "$m" ] && echo "Uses $(h "$(basename "$m")") from the model's folder." || echo "<b>No mtp-*.gguf next to the model</b>: download it from the PreonStar list, or this stays off."
 	else echo "Uses the draft head inside unsloth's Qwen4 GGUF (draft 2)."; fi
+elif [ "$(q36_model_kind)" = muse ]; then m=$(muse_draft_for "$M_PATH"); [ -n "$m" ] && echo "Uses $(h "$(basename "$m")") from the model's folder." || echo "<b>No DFlash2 head next to the model</b>: download it from the QuarkStar list, or this stays off."
 else echo "Uses the MTP head inside the model file (the projects' release GGUFs have one)."; fi )</p></div>
 EOM
 fi )
@@ -942,9 +1044,9 @@ EOF
 		echo '<input type="hidden" name="q_ssd" value="off"><input type="hidden" name="q_ssdcache" value="">'
 	fi
 	cat <<EOF
-<div><label>Disk KV cache</label><select name="q_kvdisk"><option value=""$(sel "$Q_KVDISK" "")>off</option><option value="2048"$(sel "$Q_KVDISK" 2048)>on, up to 2 GiB</option><option value="4096"$(sel "$Q_KVDISK" 4096)>on, up to 4 GiB</option><option value="8192"$(sel "$Q_KVDISK" 8192)>on, up to 8 GiB</option></select><p class="hint">Saves conversation state to disk so resent long prompts (coding agents) aren't processed again. Writes to the system drive.</p></div>
+<div><label>Disk KV cache</label><select name="q_kvdisk"><option value=""$(sel "$Q_KVDISK" "")>off</option><option value="2048"$(sel "$Q_KVDISK" 2048)>on, up to 2 GiB</option><option value="4096"$(sel "$Q_KVDISK" 4096)>on, up to 4 GiB</option><option value="8192"$(sel "$Q_KVDISK" 8192)>on, up to 8 GiB</option></select><p class="hint">Saves conversation state to disk so resent long prompts (coding agents) aren't processed again. Kept on the data partition.</p></div>
 </div>
-<h2 style="margin-top:16px">Server</h2><div class="grid">
+<h2 style="margin-top:20px">Server</h2><div class="grid">
 <div><label>Port</label><input type="number" name="port" min="1" max="65535" value="$(h "$M_PORT")"></div>
 <div><label>Extra args ($(engine_bin), advanced)</label><input type="text" name="extra" value="$(h "$M_EXTRA")"></div>
 $( [ "$M_ENGINE" = p36 ] && echo '<div><label>API key (empty = none)</label><input type="text" name="apikey" value="'"$(h "$M_APIKEY")"'" autocomplete="off"></div>' )
@@ -956,11 +1058,13 @@ EOF
 render_editor() {   # orig-name error
 	local orig=$1 err=$2 budget model mm cmp avail ctx kv fit max note p size i t v cand
 	[ -n "$M_PATH" ] && model_exists "$M_PATH" && model_meta "$M_PATH"
+	# the list says /models; older profiles may say /srv/models
+	case $M_PATH in "$MODELS"/.found/*) ;; "$MODELS"/*) [ -e /models ] && M_PATH=/models/${M_PATH#"$MODELS"/} ;; esac
 	budget=$(gpu_budget_mib)
-	render_head "${P_NAME:-New profile}"
+	render_head "$( [ -n "$orig" ] && echo "Profile $orig" || echo "New profile")" "A model with all its settings."
 	[ -n "$err" ] && printf '<div class="msg err">%s</div>\n' "$(h "$err")"
 	cat <<EOF
-<main><section class="card wide"><h2>$( [ -n "$orig" ] && echo "Edit profile" || echo "New profile")</h2>
+<main><section class="card wide"><h2>Model</h2>
 <form method="post" action="$SELF?page=profile" id="pf">
 <input type="hidden" name="orig" value="$(h "$orig")">
 <input type="hidden" name="prev_model" value="$(h "$M_PATH")">
@@ -974,7 +1078,7 @@ EOF
 			"$(h "$(model_label_bcq "$p")")" "$size" "$(h "$(place_of "$p")")"
 	done
 	cat <<EOF
-</select><p class="hint">Models in /models and on USB drives. Get new ones under Downloads &amp; Uploads.</p></div>
+</select><p class="hint">From /models and every other drive. More under <a href="$SELF?page=hf">Models</a>.</p></div>
 </div>
 EOF
 	if [ -n "$M_PATH" ] && model_exists "$M_PATH"; then
@@ -1021,16 +1125,17 @@ EOF
 		if nvme; then
 			printf '<input type="hidden" name="kv" value="q8_0/q8_0"><input type="hidden" name="np" value="1"><input type="hidden" name="ub" value="%s"><input type="hidden" name="lm" value="%s"><input type="hidden" name="fa" value="on">\n' "$(h "$M_UB")" "$(h "$M_LM")"
 			cat <<EOF
-<div class="msg">NVMe mode: this mixture-of-experts model ($(model_size_mib "$M_PATH") MiB) is bigger than the board's memory. llama.cpp-bc250 runs every layer on the GPU and reads the routed experts a token needs from the drive into a GPU expert cache, sized from the free memory at start.$(on_usb "$M_PATH" && echo ' <b>The model is on a USB drive: expect it to be several times slower than from the M.2 NVMe drive.</b>')</div>
+<div class="msg">NVMe mode: all $(hmib "$(model_size_mib "$M_PATH")") of this mixture-of-experts model run on this board. Every layer is on the GPU; the routed experts stay on the drive and are fetched into a GPU expert cache when a token asks for them.$(on_usb "$M_PATH" && echo ' <b>This copy is on a USB drive: expect several times the speed from the M.2 drive.</b>')</div>
 <div class="grid">
 <div><label>Preset</label><select name="preset">
 <option value="balanced"$(sel "$M_PRESET" balanced)>balanced - default, cached understudies for experts on disk</option>
-<option value="quality"$(sel "$M_PRESET" quality)>quality - closer to the full model, ~40% slower</option>
+<option value="quality-fast"$(sel "$M_PRESET" quality-fast)>quality-fast - quality, with more understudies</option>
+<option value="quality"$(sel "$M_PRESET" quality)>quality - closer to the full model</option>
 <option value="quality-exact"$(sel "$M_PRESET" quality-exact)>quality-exact - the router's own experts, slowest</option>
 <option value="fast"$(sel "$M_PRESET" fast)>fast - 3 experts per token</option>
-</select><p class="hint">All keep the KV cache in q8_0. On the board: NemoChonk-Nano 11.3 / 6.8 / 3.7 tokens/s, Flash Next ~16 / 13.5 / 4.5 (balanced / quality / quality-exact).</p></div>
-<div><label>Context (tokens, 0 = preset cap)</label><input type="number" name="ctx" min="0" value="$( [ "$M_CTX" = auto ] && echo 0 || h "$M_CTX")"><p class="hint">The cap is 32K (64K for quality). More is honored, at the expert cache's expense.</p></div>
-<div><label>Warm start</label><select name="moewarm"><option value="on"$(sel "$M_MOEWARM" on)>on - reload last time's cached experts</option><option value="off"$(sel "$M_MOEWARM" off)>off</option></select><p class="hint">First reply ~14 instead of ~8.5 tokens/s; ~15 s longer start.</p></div>
+</select><p class="hint">Measured on a board, tokens/s: NemoChonk IQ3_XXS 28 balanced, 25 quality-fast, 18-21 quality; Flash Next ~16 balanced, 10-13 quality.</p></div>
+<div><label>Context (tokens, 0 = preset cap)</label><input type="number" name="ctx" min="0" value="$( [ "$M_CTX" = auto ] && echo 0 || h "$M_CTX")"><p class="hint">The cap is 64K for NemoChonk; for Flash Next 32K, 64K with quality. More is honored, at the expert cache's expense.</p></div>
+<div><label>Warm start</label><select name="moewarm"><option value="on"$(sel "$M_MOEWARM" on)>on - while nobody is asking anything</option><option value="off"$(sel "$M_MOEWARM" off)>off</option></select><p class="hint">Reads back the experts that were cached last time, for a quicker first reply.</p></div>
 <div><label>Reasoning (thinking models)</label><select name="reason">
 <option value="auto"$(sel "$M_REASON" auto)>model default</option><option value="on"$(sel "$M_REASON" on)>always think</option><option value="off"$(sel "$M_REASON" off)>never think</option>
 </select></div>
@@ -1054,7 +1159,7 @@ EOF
 		for ctx in 2048 4096 8192 16384 32768 49152 65536 98304 131072 196608 262144; do
 			[ "$ctx" -gt "$max" ] && break
 			kv=$(kv_mib "$ctx" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
-			if [ "$A_nkvo" = on ] || [ "$kv" -le "$avail" ]; then fit="fits"; else fit="TOO BIG"; fi
+			if [ "$A_nkvo" = on ] || [ "$kv" -le "$avail" ]; then fit="fits"; else fit="over budget"; fi
 			[ "$ctx" = "$M_CTX" ] && found=1
 			printf '<option value="%s"%s>%s - KV %s MiB - %s</option>\n' "$ctx" "$(sel "$ctx" "$M_CTX")" "$ctx" "$kv" "$fit"
 		done
@@ -1062,6 +1167,11 @@ EOF
 		cat <<EOF
 <option value="custom"$( [ -n "$custom" ] && echo ' selected')>Custom...</option>
 </select><input type="number" name="ctx_custom" min="512" placeholder="custom size" value="$custom" style="margin-top:4px"></div>
+<div><label>Reasoning (thinking models)</label><select name="reason">
+<option value="auto"$(sel "$M_REASON" auto)>model default</option><option value="on"$(sel "$M_REASON" on)>always think</option><option value="off"$(sel "$M_REASON" off)>never think</option>
+</select></div>
+</div>
+<details$( { [ "$M_UB" != 512 ] || [ "$M_NP" != 1 ] || [ "$M_FA" != on ] || [ -n "$M_CTXCP" ]; } && echo ' open')><summary>Speed and loading</summary><div class="grid">
 <div><label>Micro-batch (ubatch)</label><input type="number" name="ub" min="32" value="$(h "$M_UB")"><p class="hint">Compute buffer size. 256 saves memory, 1024+ speeds up long prompts.</p></div>
 <div><label>Parallel slots</label><input type="number" name="np" min="1" max="16" value="$(h "$M_NP")"><p class="hint">Requests served at once; context is shared.</p></div>
 <div><label>Load mode</label><select name="lm">
@@ -1072,25 +1182,23 @@ EOF
 <div><label>Flash attention</label><select name="fa">
 <option value="on"$(sel "$M_FA" on)>on</option><option value="auto"$(sel "$M_FA" auto)>auto</option><option value="off"$(sel "$M_FA" off)>off</option>
 </select></div>
-<div><label>Reasoning (thinking models)</label><select name="reason">
-<option value="auto"$(sel "$M_REASON" auto)>model default</option><option value="on"$(sel "$M_REASON" on)>always think</option><option value="off"$(sel "$M_REASON" off)>never think</option>
-</select></div>
 EOF
 		if [ -n "$MI_SWA" ] || [ -n "$MI_FAI" ] || [ -n "$MI_SSM" ] || echo "$MI_KVH" | grep -q ','; then
 			cat <<EOF
 <div><label>Context checkpoints</label><input type="number" name="ctxcp" min="0" value="$(h "$M_CTXCP")" placeholder="32 (default)"><p class="hint">Sliding-window/hybrid model: checkpoints live in system RAM. Fewer = less RAM.</p></div>
 EOF
 		fi
+		echo '</div></details><div>'
 		fi   # nvme
 		cat <<EOF
 </div>
-<h2 style="margin-top:16px">Server</h2><div class="grid">
+<h2 style="margin-top:20px">Server</h2><div class="grid">
 <div><label>Port</label><input type="number" name="port" min="1" max="65535" value="$(h "$M_PORT")"></div>
 <div><label>Alias (model name for clients)</label><input type="text" name="alias" value="$(h "${M_ALIAS:-$(model_label "$M_PATH")}")"></div>
-<div><label>API key (empty = none)</label><input type="text" name="apikey" value="$(h "$M_APIKEY")" autocomplete="off"></div>
-<div><label>Temperature (empty = model default)</label><input type="text" name="temp" value="$(h "$M_TEMP")"></div>
+<div><label>API key</label><input type="text" name="apikey" placeholder="none" value="$(h "$M_APIKEY")" autocomplete="off"></div>
+<div><label>Temperature</label><input type="text" placeholder="model default" name="temp" value="$(h "$M_TEMP")"></div>
 <div><label>llama.cpp web chat UI</label><select name="webui"><option value="off"$(sel "$M_WEBUI" off)>off - API only</option><option value="on"$(sel "$M_WEBUI" on)>on (~3 MB RAM while used, no GPU memory)</option></select></div>
-<div><label>Extra args (advanced)</label><input type="text" name="extra" value="$(h "$M_EXTRA")"></div>
+<div><label>Extra arguments</label><input type="text" name="extra" value="$(h "$M_EXTRA")"></div>
 </div>
 <details$( [ -n "$(adv_args)" ] && echo ' open')><summary>Advanced llama.cpp options ($(for i in $(adv_ids); do [ -n "$(adv_get "$i")" ] && echo x; done | wc -l) changed)</summary>
 EOF
@@ -1115,7 +1223,7 @@ EOF
 		# summary estimate
 		if nvme; then
 			cat <<EOF
-<h2 style="margin-top:16px">Memory</h2>
+<h2 style="margin-top:20px">Memory</h2>
 <p class="hint">NVMe mode sizes itself: everything except the routed experts goes on the GPU, and the free memory left at start becomes the expert cache. The server log reports the cache size and its hit rate.</p>
 EOF
 		else
@@ -1128,21 +1236,21 @@ EOF
 		fi
 		cls=ok; [ "$tot" != "?" ] && [ "$tot" -gt $((budget - 384)) ] && cls=bad
 		cat <<EOF
-<h2 style="margin-top:16px">Memory estimate</h2>
+<h2 style="margin-top:20px">Memory estimate</h2>
 <table><tr><th>Weights</th><td>$model MiB</td></tr>
 $( [ "$mm" -gt 0 ] && printf '<tr><th>Vision projector</th><td>%s MiB</td></tr>' "$mm")
 <tr><th>KV cache</th><td>$(h "$kvs")</td></tr>
 <tr><th>Compute buffers</th><td>~$cmp MiB$( star && echo " ($(engine_label) graph, rough)")</td></tr>
-<tr><th>Total / GPU memory</th><td class="$cls"><b>$tot MiB</b> of $budget MiB$( [ "$cls" = bad ] && echo ' - will not fit')</td></tr></table>
+<tr><th>Total / GPU memory</th><td class="$cls"><b>$tot MiB</b> of $budget MiB$( [ "$cls" = bad ] && echo ' - over budget')</td></tr></table>
 <p class="hint">Estimates; the server log shows the real allocations$( star && echo ' (QuarkStar/PreonStar: the "context buffers" line)')$( star && [ "$Q_SSD" = on ] && echo '. With SSD streaming only part of the weights stays in memory; the weights figure is a rough third of the file')$( star && [ "$(q36_model_kind)" = moe ] && [ "$Q_MTP" != on ] && [ "$MI_LAYERS" = 41 ] && echo '. The MTP head (~318 MiB) stays on disk unless speculative decoding is on'). Press "Update estimate" after changing settings.</p>
 EOF
 		fi
 	fi
 	cat <<EOF
-<div class="row" style="margin-top:14px">
+<div class="row" style="margin-top:20px">
 <button name="do" value="estimate">Update estimate</button>
 <button name="do" value="save">Save</button>
-<button name="do" value="activate" class="p">Save &amp; activate</button>
+<button name="do" value="activate" class="p">Save and run</button>
 <a class="btn" href="$SELF">Cancel</a>
 </div></form></section></main></body></html>
 EOF
@@ -1188,6 +1296,16 @@ if [ "$page" = profile ]; then
 		render_editor "$name" ""
 	fi
 	state_load /none
+	# from the library: this model, with the defaults for it
+	pre=$(field "$QUERY_STRING" model)
+	if [ -n "$pre" ] && list_models | cut -f1 | grep -qxF "$pre"; then
+		M_PATH=$pre
+		if on_usb "$M_PATH"; then M_LM=none; fi
+		M_ALIAS=$(model_label "$M_PATH")
+		is_bcq "$M_PATH" && M_ENGINE=p36
+		model_meta "$M_PATH" && engine_set "$M_ENGINE"
+		P_NAME=$(profile_unique_name "$(printf %s "$M_ALIAS" | cut -c1-36)")
+	fi
 	render_editor "" ""
 fi
 
@@ -1262,7 +1380,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
 	prune)
 		src=$(field "$body" src); pol=$(field "$body" policy)
 		case $pol in english|latin) ;; *) redirect "Unknown vocabulary policy" hf ;; esac
-		case $src in "$MODELS"/*.gguf|/models/*.gguf|/media/*.gguf|/mnt/*.gguf) ;; *) redirect "Choose a model" hf ;; esac
+		case $src in "$MODELS"/*.gguf|/models/*.gguf|/media/*.gguf|/mnt/*.gguf|/home/*.gguf) ;; *) redirect "Choose a model" hf ;; esac
 		case $src in *..*) redirect "Choose a model" hf ;; esac
 		[ -f "$src" ] || redirect "Model file not found" hf
 		nm=$(basename "$src"); nm="${nm%.*}-vocab-$pol.gguf"
@@ -1279,6 +1397,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
 			url)   setsid "$DLD" -d "$dd" url "$a1" "$a2" </dev/null >/dev/null 2>&1 & ;;
 			hfrepo) setsid "$DLD" -d "$dd" hfrepo "$a1" "$a2" </dev/null >/dev/null 2>&1 & ;;
 			prune) setsid "$DLD" prune "$a1" "$a2" </dev/null >/dev/null 2>&1 & ;;
+			copy)  setsid "$DLD" copy "$a1" </dev/null >/dev/null 2>&1 & ;;
 			*)     setsid "$DLD" -d "$dd" hf "$a1" "$a2" "$(kv "$st" total | tr -cd 0-9)" </dev/null >/dev/null 2>&1 & ;;
 		esac
 		redirect "Resuming $nm" hf ;;
@@ -1294,7 +1413,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		for st in /run/moraine/dl/*.state; do
 			[ -f "$st" ] || continue
 			case $(kv "$st" status) in
-			downloading|starting|checking|pruning) ;;
+			downloading|starting|checking|pruning|copying) ;;
 			*)	nm=$(kv "$st" name); dd=$(kv "$st" dir); : "${dd:=$MODELS}"
 				case $nm in
 					*-00001-of-*.gguf) rm -f "$dd/${nm%-00001-of-*.gguf}"-*-of-*.gguf.part ;;
@@ -1312,7 +1431,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		redirect "Hugging Face token saved (used for gated and private models)" hf ;;
 	sys-cu)
 		m=$(field "$body" cumode)
-		case $m in 0|3) ;; *) redirect "Invalid CU mode" system ;; esac
+		case $m in 0|3) ;; *) redirect "Invalid CU mode" hardware ;; esac
 		if grep -q '^options amdgpu .*bc250_cc_write_mode=' "$CU_CONF" 2>/dev/null; then
 			sed -i "s/bc250_cc_write_mode=[0-9]*/bc250_cc_write_mode=$m/" "$CU_CONF"
 		else
@@ -1320,48 +1439,48 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		fi
 		list=$(printf '%s' "$body" | tr '&' '\n' | sed -n 's/^wgp=//p' | sed 's/%2E/./g; s/%2e/./g' | grep -E '^[01]\.[01]\.[0-4]$' | tr '\n' ',' | sed 's/,$//')
 		for sa in 0.0 0.1 1.0 1.1; do
-			[ "$(echo "$list" | tr ',' '\n' | grep -c "^$sa\.")" -ge 5 ] && redirect "Refusing to disable all 5 WGPs of shader array $sa" system
+			[ "$(echo "$list" | tr ',' '\n' | grep -c "^$sa\.")" -ge 5 ] && redirect "Refusing to disable all 5 WGPs of shader array $sa" hardware
 		done
 		if [ -n "$list" ]; then
 			printf '# Written by the Moraine admin page. Format SE.SH.WGP (1 WGP = 2 CUs).\noptions amdgpu disable_cu=%s\n' "$list" > "$MASK_CONF"
 		else
 			rm -f "$MASK_CONF"
 		fi
-		redirect "Saved: $( [ "$m" = 3 ] && echo '40 CU mode' || echo 'stock 24 CU')$( [ -n "$list" ] && echo ", disabled WGPs $list"). Reboot to apply" system ;;
+		redirect "Saved: $( [ "$m" = 3 ] && echo '40 CU mode' || echo 'stock 24 CU')$( [ -n "$list" ] && echo ", disabled WGPs $list"). Reboot to apply" hardware ;;
 	sys-gov)
 		pts=$TMP/pts; : > "$pts"
 		i=0
 		while [ $i -lt 12 ]; do
 			f=$(field "$body" "f$i"); v=$(field "$body" "v$i")
 			if [ -n "$f$v" ]; then
-				is_uint "$f" && is_uint "$v" || redirect "Governor: frequency and voltage must be whole numbers" system
+				is_uint "$f" && is_uint "$v" || redirect "Governor: frequency and voltage must be whole numbers" hardware
 				echo "$f $v" >> "$pts"
 			fi
 			i=$((i + 1))
 		done
 		sort -n "$pts" -o "$pts"
 		mn=$(field "$body" gmin); mx=$(field "$body" gmax); thr=$(field "$body" thr); rec=$(field "$body" rec)
-		is_uint "$mn" && is_uint "$mx" && [ "$mn" -le "$mx" ] || redirect "Governor: need min <= max clock" system
-		is_uint "$thr" && is_uint "$rec" && [ "$rec" -lt "$thr" ] && [ "$thr" -le 100 ] || redirect "Governor: need recover < throttle <= 100" system
+		is_uint "$mn" && is_uint "$mx" && [ "$mn" -le "$mx" ] || redirect "Governor: need min <= max clock" hardware
+		is_uint "$thr" && is_uint "$rec" && [ "$rec" -lt "$thr" ] && [ "$thr" -le 100 ] || redirect "Governor: need recover < throttle <= 100" hardware
 		err=$(gov_validate "$pts" | head -n1)
-		[ -n "$err" ] && redirect "Governor: $err" system
+		[ -n "$err" ] && redirect "Governor: $err" hardware
 		top=$(tail -n1 "$pts" | cut -d' ' -f1)
-		[ "$mx" -gt "$top" ] && redirect "Governor: max clock $mx MHz is above the highest point ($top MHz)" system
+		[ "$mx" -gt "$top" ] && redirect "Governor: max clock $mx MHz is above the highest point ($top MHz)" hardware
 		gov_write "$pts" "$mn" "$mx" "$thr" "$rec"
-		if gov_restart; then redirect "Governor settings saved and applied" system
-		else cp -p "$GOV_CONF.bak" "$GOV_CONF"; gov_restart; redirect "The governor did not start with these settings; previous settings restored" system; fi ;;
+		if gov_restart; then redirect "Governor settings saved and applied" hardware
+		else cp -p "$GOV_CONF.bak" "$GOV_CONF"; gov_restart; redirect "The governor did not start with these settings; previous settings restored" hardware; fi ;;
 	sys-gtt)
 		gm=$(field "$body" gttmode); gv=$(field "$body" gttval)
 		total=$(awk '/^MemTotal:/ { print int($2/1024) }' /proc/meminfo)
-		is_uint "$gv" || redirect "GTT: enter a number of MiB" system
+		is_uint "$gv" || redirect "GTT: enter a number of MiB" hardware
 		if [ "$gm" = fixed ]; then
-			[ "$gv" -ge 1024 ] && [ "$gv" -le $((total - 256)) ] || redirect "GTT: fixed size must be 1024-$((total - 256)) MiB" system
+			[ "$gv" -ge 1024 ] && [ "$gv" -le $((total - 256)) ] || redirect "GTT: fixed size must be 1024-$((total - 256)) MiB" hardware
 			printf '# Written by the Moraine admin page.\nGTT_RESERVE_MB="1024"\nGTT_MB="%s"\n' "$gv" > "$GTT_CONF"
 		else
-			[ "$gv" -ge 256 ] && [ "$gv" -le 8192 ] || redirect "GTT: reserve must be 256-8192 MiB" system
+			[ "$gv" -ge 256 ] && [ "$gv" -le 8192 ] || redirect "GTT: reserve must be 256-8192 MiB" hardware
 			printf '# Written by the Moraine admin page.\nGTT_RESERVE_MB="%s"\nGTT_MB=""\n' "$gv" > "$GTT_CONF"
 		fi
-		redirect "GTT pool setting saved. Reboot to apply" system ;;
+		redirect "GTT pool setting saved. Reboot to apply" hardware ;;
 	sys-theme)
 		if [ "$(field "$body" reset)" = 1 ]; then rm -f "$THEME_FILE"; redirect "Appearance reset to the automatic theme" system; fi
 		t=$(field "$body" theme); [ -n "$(theme_row "$t")" ] || redirect "Unknown theme" system
@@ -1392,22 +1511,47 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		redirect "Changing the password failed" system ;;
 	bench|speedtest)
 		if [ -f "/run/moraine/$action.pid" ] && kill -0 "$(cat "/run/moraine/$action.pid")" 2>/dev/null; then
-			redirect "$action is already running" system
+			redirect "$action is already running" hardware
 		fi
 		( "$MS" cli "$action" > "/run/moraine/$action.txt" 2>&1 </dev/null & echo $! > "/run/moraine/$action.pid" )
-		redirect "$( [ "$action" = bench ] && echo 'Benchmark started (1-3 minutes; the server is stopped meanwhile)' || echo 'Drive speed test started')" system ;;
+		redirect "$( [ "$action" = bench ] && echo 'Benchmark started (1-3 minutes; the server is stopped meanwhile)' || echo 'Drive speed test started')" hardware ;;
 	update-check)
 		"$UPD" check >/dev/null 2>&1
-		redirect "Checked GitHub for a new release" ;;
+		redirect "Asked GitHub for the latest release" system ;;
 	update-install)
-		if err=$("$UPD" install 2>&1); then redirect "Update started: it downloads and installs in the background"
-		else redirect "Update not started: $(printf %s "$err" | tail -n1)"; fi ;;
+		if err=$("$UPD" install 2>&1); then redirect "The update is under way. The LLM server keeps running meanwhile" system
+		else redirect "Update not started: $(printf %s "$err" | tail -n1)" system; fi ;;
 	update-rollback)
-		if err=$("$UPD" rollback 2>&1); then redirect "$(printf %s "$err" | tail -n1)"
-		else redirect "Not changed: $(printf %s "$err" | tail -n1)"; fi ;;
+		if err=$("$UPD" rollback 2>&1); then redirect "$(printf %s "$err" | tail -n1)" system
+		else redirect "Not changed: $(printf %s "$err" | tail -n1)" system; fi ;;
 	reboot)
 		( sleep 2; reboot ) >/dev/null 2>&1 </dev/null &
-		redirect "Rebooting - this page comes back in about a minute" ;;
+		render_reboot ;;
+	poweroff)
+		( sleep 2; poweroff ) >/dev/null 2>&1 </dev/null &
+		redirect "Shutting down. Good night" system ;;
+	drive)
+		u=$(field "$body" uuid); m=$(field "$body" mode)
+		case $m in ro|rw|off) ;; *) redirect "Unknown drive setting" drives ;; esac
+		if err=$("$DRIVES" "$m" "$u" 2>&1); then redirect "Drive setting saved" drives
+		else redirect "$(printf %s "$err" | tail -n1)" drives; fi ;;
+	drive-auto)
+		"$DRIVES" auto "$( [ "$(field "$body" auto)" = no ] && echo no || echo yes)" >/dev/null 2>&1
+		redirect "Automatic mounting changed" drives ;;
+	find-scan)
+		"$DRIVES" mount >/dev/null 2>&1
+		setsid "$FINDER" scan </dev/null >/dev/null 2>&1 &
+		sleep 1
+		redirect "Searching the drives for models" hf ;;
+	model-copy)
+		src=$(field "$body" model)
+		awk -F'\t' -v p="$src" '$1 == p { f = 1 } END { exit !f }' "$MODEL_INDEX" 2>/dev/null || redirect "Model not found, search the drives again" hf
+		nm=$(basename "$src")
+		dl_busy "$nm" && redirect "$nm is already being copied" hf
+		[ -e "$MODELS/$nm" ] && redirect "$nm exists in /models already" hf
+		setsid "$DLD" copy "$src" </dev/null >/dev/null 2>&1 &
+		sleep 1
+		redirect "Copying $nm to /models" hf ;;
 	*) redirect "Unknown action" ;;
 	esac
 fi
@@ -1416,6 +1560,8 @@ fi
 msg=$(field "$QUERY_STRING" msg)
 case $page in
 	system) render_system ;;
+	hardware) render_hardware ;;
+	drives) render_drives ;;
 	hf) render_hf ;;
 esac
 eval "$("$MS" cli state 2>/dev/null)"          # mode active running boot
@@ -1454,107 +1600,78 @@ if [ "$running" = yes ] && [ "$healthy" = yes ]; then srv="running"; cls=ok
 elif [ "$running" = yes ]; then srv="starting / loading model"; cls=warn
 else srv="stopped"; cls=off; fi
 
-render_head "$(hostname)"
+gpu_u=0 gpu_t=0
+[ -n "$dev" ] && gpu_u=$(( (vu + gu) / 1048576 )) gpu_t=$(( (vt + gt) / 1048576 ))
+set -- $(awk '/^MemTotal:/ { t = $2 } /^MemAvailable:/ { a = $2 } END { printf "%d %d", (t - a) / 1024, t / 1024 }' /proc/meminfo)
+ram_u=$1 ram_t=$2
+set -- $(df -Pm "$MODELS" | awk 'NR == 2 { print $3, $2 }')
+dsk_u=$1 dsk_t=$2
+tdeg=$(printf %s "$temp" | tr -cd 0-9)
+of_gib() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%.1f of %.1f GiB", a / 1024, b / 1024 }'; }
+ring() {   # percent centre label small
+	printf '<div><div class="ring" style="--p:%s">%s</div><span>%s</span><small>%s</small></div>\n' "$1" "$2" "$3" "$4"
+}
+base=http://$(h "$host"):$port
+
+render_head "Dashboard" "$( [ "$running" = yes ] && [ "$healthy" = yes ] && echo "Up and thinking." || { [ "$running" = yes ] && echo "Waking up." || echo "Resting."; } ) $uptime since the last boot."
 [ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
+[ -e /etc/moraine/default-password ] && printf '<div class="msg err">The root password is still the default. <a href="%s?page=system">Change it</a> before your network gets ideas.</div>\n' "$SELF"
 cat <<EOF
 <main>
-<section class="card wide" id="loadcard" style="display:none"><h2>Loading model <span id="loadmodel"></span></h2>
+<section class="card wide" id="loadcard" hidden><h2>Loading <span id="loadmodel"></span></h2>
 <progress id="loadbar" value="0" max="100"></progress>
 <p class="hint" id="loadtxt"></p></section>
-<section class="card"><h2>LLM server</h2><table>
-<tr><th>Status</th><td class="$cls">$srv</td></tr>
-<tr><th>Active profile</th><td>$(h "${active:-none}")</td></tr>
-<tr><th>Start at boot</th><td>$boot</td></tr>
-<tr><th>API</th><td><code>http://$(h "$host"):$port/v1</code></td></tr>
-<tr><th>Server mode</th><td>$( if [ "$mode" = swap ]; then echo 'swap: <a href="http://'"$(h "$host")"':'"$port"'/ui" target="_blank">llama-swap</a> serves every profile; the request&#39;s <code>model</code> (a profile name) picks one'; else echo 'single: the active profile'; fi )$( [ "$mode" = swap ] && [ -n "$swaprun" ] && printf '<br><span class="hint">loaded now: %s</span>' "$(h "$swaprun")")</td></tr>
-<tr><th>Engine</th><td>$( case $engine in q36) echo 'QuarkStar (q36-server)' ;; p36) echo 'PreonStar (p36-server)' ;; *) echo 'llama.cpp (llama-server)' ;; esac)</td></tr>
-$( star "$engine" && echo '<tr><th>Anthropic API</th><td><code>http://'"$(h "$host")"':'"$port"'/v1/messages</code></td></tr>' || echo '<tr><th>Web chat</th><td><a href="http://'"$(h "$host")"':'"$port"'/" target="_blank">llama.cpp web UI</a> (if enabled in the profile)</td></tr>')
-EOF
-[ -n "$starterr" ] && printf '<tr><th>Last failure</th><td class="warn">%s</td></tr>\n' "$(h "$starterr")"
-cat <<EOF
-</table><div class="row">
-<form class="i" method="post"><input type="hidden" name="action" value="$( [ "$running" = yes ] && echo stop || echo start )">
-<button class="p">$( [ "$running" = yes ] && echo 'Stop &amp; unload model' || echo 'Start' )</button></form>
-<form class="i" method="post"><input type="hidden" name="action" value="$( [ "$boot" = yes ] && echo boot-off || echo boot-on )">
-<button>$( [ "$boot" = yes ] && echo "Don't start at boot" || echo 'Start at boot' )</button></form>
-$( [ "$swap" = yes ] && printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="%s"><button>%s</button></form>' \
-	"'$( [ "$mode" = swap ] && echo 'Serve only the active profile again?' || echo 'Serve every profile through llama-swap? A request for another profile unloads the running model and loads that one.')'" \
-	"$( [ "$mode" = swap ] && echo mode-single || echo mode-swap)" "$( [ "$mode" = swap ] && echo 'Single-profile mode' || echo 'Swap mode (all profiles)')" )
-</div></section>
+<section class="card" id="srv" data-live><h2>LLM server</h2>
+<div class="state $cls"><i></i><div><b>$(case $cls in ok) echo Running ;; warn) echo Loading ;; *) echo Stopped ;; esac)</b><br><span>$( [ -n "$active" ] && h "$active" || echo "no profile yet") $( [ -n "$active" ] && echo "on $(engine_label "$engine")")</span></div></div>
+$( [ -n "$starterr" ] && printf '<p class="warn">Last start failed: %s</p>' "$(h "$starterr")")
+$( [ "$mode" = swap ] && printf '<p class="hint">Serving every profile: a request&#39;s <code>model</code> picks one.%s</p>' "$( [ -n "$swaprun" ] && printf ' Loaded now: %s.' "$(h "$swaprun")")")
+<div class="url"><code>$base/v1</code><button type="button" data-copy="$base/v1">Copy</button></div>
+<p class="hint">OpenAI-compatible$(star "$engine" && echo ', and Anthropic at <code>/v1/messages</code>').</p>
+<div class="row">
+<form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="$( [ "$running" = yes ] && echo stop || echo start )">
+<button$( [ "$running" = yes ] || echo ' class="p"')>$( [ "$running" = yes ] && echo 'Stop and unload' || echo 'Start' )</button></form>
+$( if [ "$running" = yes ] && [ "$mode" = swap ]; then echo "<a class=\"btn\" href=\"$base/ui\" target=\"_blank\">llama-swap</a>"
+elif [ "$running" = yes ] && ! star "$engine" && ! conf_get "$LLAMA_CONF" LLAMA_ARGS | grep -q -- --no-webui; then echo "<a class=\"btn p\" href=\"$base/\" target=\"_blank\">Open chat</a>"; fi )
+</div>
+<details><summary>Serving options</summary>
+<div class="row"><form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="$( [ "$boot" = yes ] && echo boot-off || echo boot-on )"><button>$( [ "$boot" = yes ] && echo "Starts at boot: turn off" || echo "Does not start at boot: turn on" )</button></form>
+$( [ "$swap" = yes ] && printf '<form class="i" method="post" action="%s"><input type="hidden" name="action" value="%s"><button>%s</button></form>' "$SELF" "$( [ "$mode" = swap ] && echo mode-single || echo mode-swap )" "$( [ "$mode" = swap ] && echo 'Serve only the active profile' || echo 'Serve all profiles on demand' )" )</div>
+<p class="hint">On demand: requests name a profile and llama-swap loads it, one at a time.</p></details>
+</section>
+<section class="card" id="res" data-live><h2>Resources</h2><div class="rings">
+$( [ -n "$dev" ] && ring "$(pct "$gpu_u" "$gpu_t")" "$(pct "$gpu_u" "$gpu_t")%" "GPU memory" "$(of_gib "$gpu_u" "$gpu_t")")
+$( [ -n "$tdeg" ] && ring "$tdeg" "$tdeg&deg;" "GPU" "${cus:-?} CUs$( [ "$cumode" = 3 ] && echo ', unlocked')")
+$(ring "$(pct "$ram_u" "$ram_t")" "$(pct "$ram_u" "$ram_t")%" "System RAM" "$(of_gib "$ram_u" "$ram_t")")
+$(ring "$(pct "$dsk_u" "$dsk_t")" "$(pct "$dsk_u" "$dsk_t")%" "Models" "$(hmib $((dsk_t - dsk_u))) free")
+</div>
+$( [ -n "$dev" ] || echo '<p class="warn">BC-250 GPU not found. That is the part this whole thing is about.</p>')
+<p class="hint">Load $loadavg</p></section>
 
-<section class="card"><h2>GPU &amp; memory</h2><table>
+<section class="card wide" id="profs" data-live><h2>Profiles</h2>
 EOF
-if [ -n "$dev" ]; then
-	cat <<EOF
-<tr><th>VRAM</th><td>$(mibs "$vu") / $(mibs "$vt")<div class="bar"><i style="width:$(pct "$vu" "$vt")%"></i></div></td></tr>
-<tr><th>GTT pool</th><td>$(mibs "$gu") / $(mibs "$gt")<div class="bar"><i style="width:$(pct "$gu" "$gt")%"></i></div></td></tr>
-<tr><th>Temperature</th><td>${temp:-?}</td></tr>
-<tr><th>Compute units</th><td>${cus:-?} (mode ${cumode:-?})</td></tr>
-EOF
+"$MS" cli list > "$TMP/plist" 2>/dev/null
+if [ -s "$TMP/plist" ]; then
+	echo '<div class="profs">'
+	while IFS='|' read -r p model ctx kv act eng; do
+		printf '<div class="prof%s"><b>%s%s</b><span>%s</span><span class="hint">%s, %s</span><div class="row">' \
+			"$( [ "$act" = 1 ] && echo ' on')" "$( [ "$act" = 1 ] && echo '<span class="tag ok">active</span>')" "$(h "$p")" "$(h "$model")" "$(engine_label "$eng")" \
+			"$( [ "$ctx" = auto ] && echo 'automatic context' || echo "$ctx tokens")"
+		printf '<form class="i" method="post" action="%s"><input type="hidden" name="action" value="activate"><input type="hidden" name="profile" value="%s"><button%s>%s</button></form>' \
+			"$SELF" "$(h "$p")" "$( [ "$act" = 1 ] || echo ' class="p"' )" "$( [ "$act" = 1 ] && echo Reload || echo Run )"
+		printf '<a class="btn" href="%s?page=profile&amp;name=%s">Edit</a>' "$SELF" "$(h "$p")"
+		printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="delete"><input type="hidden" name="profile" value="%s"><button class="quiet">Delete</button></form></div></div>\n' \
+			"$SELF" "'Delete profile $(h "$p")? The model file is kept.'" "$(h "$p")"
+	done < "$TMP/plist"
+	echo "</div><div class=\"row\"><a class=\"btn p\" href=\"$SELF?page=profile\">New profile</a></div>"
 else
-	echo '<tr><td colspan="2" class="warn">BC-250 GPU not found</td></tr>'
+	cat <<EOF
+<div class="empty"><b>Nobody home yet</b>A profile is a model with its settings. Make one and the board has something to say.
+<div class="row"><a class="btn p" href="$SELF?page=profile">New profile</a><a class="btn" href="$SELF?page=hf">Get a model</a></div></div>
+EOF
 fi
 cat <<EOF
-<tr><th>System RAM</th><td>$memavail free of $memtotal</td></tr>
-<tr><th>Uptime / load</th><td>$uptime &middot; $loadavg</td></tr>
-</table></section>
-
-<section class="card wide"><h2>Profiles</h2>
-<table><tr><th></th><th>Profile</th><th>Model</th><th>Engine</th><th>Context</th><th>KV</th><th></th></tr>
-EOF
-"$MS" cli list 2>/dev/null | while IFS='|' read -r p model ctx kv act eng; do
-	mark=; [ "$act" = 1 ] && mark='&#9679;'
-	printf '<tr><td class="ok">%s</td><td><b>%s</b></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td style="white-space:nowrap">' \
-		"$mark" "$(h "$p")" "$(h "$model")" "$(engine_label "$eng")" "$ctx" "$kv"
-	printf '<form class="i" method="post"><input type="hidden" name="action" value="activate"><input type="hidden" name="profile" value="%s"><button%s>%s</button></form> ' \
-		"$(h "$p")" "$( [ "$act" = 1 ] || echo ' class="p"' )" "$( [ "$act" = 1 ] && echo Reload || echo Activate )"
-	printf '<a class="btn" href="%s?page=profile&amp;name=%s">Edit</a> ' "$SELF" "$(h "$p")"
-	printf '<form class="i" method="post" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="delete"><input type="hidden" name="profile" value="%s"><button>Delete</button></form></td></tr>\n' \
-		"'Delete profile $(h "$p")? The model file is kept.'" "$(h "$p")"
-done
-cat <<EOF
-</table>
-<div class="row"><a class="btn p" href="$SELF?page=profile">New profile</a></div>
 </section>
 
-<section class="card wide"><h2>LLM server log (last 40 lines)</h2><pre>$(tail -n 40 "$LOG" 2>/dev/null | esc)</pre></section>
-
-$(update_card)
-
-<section class="card wide"><h2>System</h2>
-<div class="row"><form class="i" method="post" onsubmit="return confirm('Reboot the box?')"><input type="hidden" name="action" value="reboot"><button>Reboot</button></form></div>
-<p class="hint">This page refreshes every 15 seconds. Everything here is also in <code>moraine-setup</code> and <code>moraine-status</code>.</p>
-</section>
-</main>
-EOF
-cat <<'EOF'
-<script>
-let loading = false;
-setTimeout(function refresh() {
-	if (loading) { setTimeout(refresh, 15000); return; }
-	location.replace(location.pathname);
-}, 15000);
-
-// model loading progress (boot, moraine-setup or this page): same data as
-// the console progress bar, from /run/moraine/load-progress
-async function progress() {
-	try {
-		const p = await (await fetch('?api=progress')).json();
-		const card = document.getElementById('loadcard');
-		if (p.active) {
-			loading = true; card.style.display = '';
-			document.getElementById('loadbar').value = p.pct || 0;
-			document.getElementById('loadmodel').textContent = p.model || '';
-			document.getElementById('loadtxt').textContent = (p.pct || 0) + '%  ' + p.phase + ': ' + p.detail;
-		} else if (loading) {
-			loading = false;
-			location.replace(location.pathname + '?msg=' + encodeURIComponent(p.rc === '0' ? 'Model loaded: ' + p.model : 'Loading ' + p.model + ' ended: ' + p.phase + ' ' + p.detail));
-			return;
-		}
-	} catch (e) {}
-	setTimeout(progress, loading ? 1000 : 3000);
-}
-progress();
-
-</script></body></html>
+<section class="card wide"><details style="margin:0;border:0;padding:0"$( [ -n "$starterr" ] && echo ' open')><summary>Server log</summary><pre id="log" data-live>$(tail -n 60 "$LOG" 2>/dev/null | esc)</pre></details></section>
+</main></body></html>
 EOF

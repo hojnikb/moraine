@@ -9,8 +9,23 @@
 # Everything is written to the normal config files, so it persists and is
 # applied at boot. Run as root.
 
-VERSION=1.1
-BT="Moraine Setup"
+VERSION=2.0
+# One of these goes next to the title of every screen.
+BT="Moraine Setup  |  $(awk -v s="$(date +%s)$$" 'BEGIN { srand(s) } { l[NR] = $0 } END { print l[int(rand() * NR) + 1] }' <<'EOT'
+16 GB, 95 billion parameters, no shame
+all your experts are belong to NVMe
+now with twice the system partitions
+arrow keys: the original touch screen
+turn it off and on again, but in slot B
+formerly employed in finance
+no cloud was harmed, or consulted
+a menu a day keeps vi away
+RTFM is under construction
+your settings are safe here, probably
+powered by busybox and stubbornness
+this title bar is hallucination-free
+EOT
+)"
 
 CU_CONF=/etc/modprobe.d/bc250-40cu.conf
 MASK_CONF=/etc/modprobe.d/bc250-disable-cu.conf
@@ -33,7 +48,7 @@ trap 'exit 130' INT TERM
 
 # ---------------------------------------------------------------- helpers --
 
-d() { dialog --stdout --backtitle "$BT" "$@"; }
+d() { dialog --stdout --no-collapse --backtitle "$BT" "$@"; }
 msg() { d --title "${2:-Info}" --msgbox "$1" 0 0; }
 yesno() { d --title "${2:-Confirm}" --yesno "$1" 0 0; }
 backup() { [ -f "$1" ] && cp -p "$1" "$1.bak"; }
@@ -434,6 +449,20 @@ bcq_meta() {   # dir
 	local c="$1/config.json"
 	j() { jq -r "(.text_config // .) | $1 // empty" "$c" 2>/dev/null; }
 	MI_BCQ=1 MI_ARCH=qwen4exp MI_NAME=$(basename "$1")
+	case $(jq -r '.architectures[0] // empty' "$c" 2>/dev/null) in Inkling2*)
+		# Inkling 2 Mini as BCQ (24 stored layers, 6-17 run three times, most
+		# with a sliding window): the fields the KV estimate needs
+		MI_ARCH=inkling2_loop
+		MI_LAYERS=$(j .num_hidden_layers) MI_EMBD=$(j .hidden_size)
+		MI_HEADS=$(j .num_attention_heads) MI_KVH=$(j .num_key_value_heads)
+		MI_KL=$(j .head_dim) MI_VL=$MI_KL MI_CTX=$(j .model_max_length)
+		MI_SWA=$(j .sliding_window_size) MI_EXPERTS=$(j .n_routed_experts) MI_VOCAB=$(j .vocab_size)
+		MI_SWA_PAT=$(jq -r '(.text_config // .) | .local_layer_ids as $l |
+			[range(.num_hidden_layers) | . as $i | if ($l | index($i)) != null then "1" else "0" end] | join(",")' "$c" 2>/dev/null)
+		MI_LOOP_S=$(j .loop_config.core_start) MI_LOOP_E=$(j .loop_config.core_end) MI_LOOP_N=$(j .loop_config.num_passes)
+		[ -n "$MI_LAYERS" ] && [ -n "$MI_EMBD" ]
+		return ;;
+	esac
 	MI_CTX=$(j .max_position_embeddings) MI_LAYERS=$(j .num_hidden_layers)
 	MI_EMBD=$(j .hidden_size) MI_HEADS=$(j .num_attention_heads)
 	MI_KVH=$(j .num_key_value_heads) MI_KL=$(j .head_dim) MI_VL=$MI_KL
@@ -543,7 +572,7 @@ model_mem_mib() {   # path [mtp on/off]
 # Does the model read an n-gram table from disk for every token (Qwen4,
 # Flash Next)? Then the drive's random-read speed sets the token rate.
 model_reads_ngrams() {   # path
-	is_bcq "$1" && return 0
+	is_bcq "$1" && { [ -f "$1/ple_ngram.bin" ] || [ -f "$1/ple/ple_ngram.bin" ]; return; }
 	case $1 in *-00001-of-*.gguf) ;; *) return 1 ;; esac
 	local f
 	for f in "${1%-00001-of-*.gguf}"-*-of-*.gguf; do ngram_shard "$f" && return 0; done
@@ -652,7 +681,7 @@ ADV_TABLE='sleep|int|--sleep-idle-seconds||Unload when idle (seconds)|frees all 
 nkvo|bool|--no-kv-offload||KV cache in system RAM|moves KV off the GPU pool|Keeps the KV cache in normal system memory instead of GPU memory. On the BC-250 both are the same RAM chips, so this only helps when the GTT pool is full but the Linux reserve has room. Prompt processing and generation get much slower. Rarely worth it here.
 swa|bool|--swa-full||Full-size sliding-window cache|costs a lot (SWA models)|Sliding-window models (Gemma 3, gpt-oss, ...) normally keep only the window for most layers. Full size keeps the whole context on every layer: prompts can be reused much better, but the KV cache becomes several times bigger. The memory estimate accounts for it.
 mmcpu|bool|--no-mmproj-offload||Vision projector on CPU|saves the projector size|Runs the image encoder on the CPU instead of the GPU. Saves its size in GPU memory; images take much longer to process. Only matters when image input is enabled.
-cpumoe|int|--n-cpu-moe||MoE experts on CPU (layers)|saves expert weights|For Mixture-of-Experts models: keep the expert weights of the first N layers on the CPU. Frees that part of GPU memory, but the 6-core CPU is far slower than the GPU, so every token gets slower. Use it only to squeeze a model in that otherwise does not fit.
+cpumoe|int|--n-cpu-moe||MoE experts on CPU (layers)|saves expert weights|For Mixture-of-Experts models: keep the expert weights of the first N layers on the CPU. Frees that part of GPU memory, but the 6-core CPU is far slower than the GPU, so every token gets slower. Use it only to free a little more memory.
 unified|tri|--kv-unified,--no-kv-unified||One KV buffer for all slots|no change in total|With several parallel slots, share one KV buffer instead of splitting the context evenly per slot: a busy slot can use context an idle one is not using. Same total size.
 reuse|int|--cache-reuse||Reuse cached prompt chunks (tokens)|none|Reuse matching pieces of earlier prompts (at least N tokens long) by shifting the KV cache, instead of recomputing them. Speeds up chats where earlier messages are edited or trimmed. Try 256. Empty = off.
 shift|tri|--context-shift,--no-context-shift||Context shift when full|none|When a conversation fills the context, drop the oldest tokens and keep generating instead of stopping with an error.
@@ -827,12 +856,12 @@ on_usb() {
 	readlink -f "/sys/class/block/$part" | grep -q '/usb[0-9]'
 }
 
-# Folders scanned for models, in display order. /models is a symlink to
-# /srv/models on this image; duplicates are removed by real path.
+# Folders listed live for models. /models is a symlink to /srv/models on
+# this image; duplicates are removed by real path. Everything else (other
+# disks, home folders) comes from moraine-find-models' index.
 model_roots() {
 	local m
 	for m in /models /srv/models; do [ -d "$m" ] && echo "$m"; done
-	for m in /media/* /mnt/*; do [ -d "$m" ] && grep -qs " $m " /proc/mounts && echo "$m"; done
 }
 
 # Vision projector for a model: *mmproj*.gguf in the same folder, the one
@@ -841,6 +870,12 @@ model_roots() {
 mmproj_for() {   # model -> projector path (or nothing)
 	local m b best= bl=-1 f n
 	m=$(basename "$1")
+	# BCQ packs bring PreonStar's own projector formats
+	if is_bcq "$1"; then
+		for f in "$1"/vision/*mmproj*q8r.safetensors "$1"/vision/*mmproj*.safetensors; do
+			[ -f "$f" ] && { echo "$f"; return 0; }
+		done
+	fi
 	for f in "$(dirname "$1")"/*mmproj*.gguf "$(dirname "$1")"/*MMPROJ*.gguf "$1"/*mmproj*.gguf; do
 		[ -f "$f" ] || continue
 		b=$(basename "$f")
@@ -857,54 +892,59 @@ model_label() {
 }
 model_label_bcq() { is_bcq "$1" && echo "$(basename "$1") (BCQ)" || model_label "$1"; }
 
-# Where a path lives, for display: "/models", "USB: STICKNAME", ...
+# Where a path lives, for display: "models", "drive STICKNAME", "home"
 place_of() {
-	case $1 in
+	local p=$1 r
+	# a link the model finder made: say where the file really is
+	case $p in */.found/*) p=$(readlink "$p") ;; esac
+	case $p in
 	/models/*|/srv/models/*) echo "models" ;;
-	/media/*) local r=${1#/media/}; echo "USB:${r%%/*}" ;;
-	/mnt/*) local r=${1#/mnt/}; echo "mnt:${r%%/*}" ;;
-	*) dirname "$1" ;;
+	/media/*) r=${p#/media/}; echo "drive ${r%%/*}" ;;
+	/mnt/*) r=${p#/mnt/}; echo "drive ${r%%/*}" ;;
+	/home/*) echo "home" ;;
+	*) dirname "$p" ;;
 	esac
 }
 
+FINDER=/usr/libexec/moraine/moraine-find-models
+DRIVES=/usr/sbin/moraine-drives
+MODEL_INDEX=/run/moraine/models.idx
 list_models() {   # → "path<TAB>size_mib" for every candidate, deduplicated
-	local seen="$TMP/seen" r p real
+	local seen="$TMP/seen" r p real size src
 	: > "$seen"
 	# GGUF files (not projectors, draft heads or later shards) and BCQ
 	# folders (PreonStar), but not unfinished downloads
 	for r in $(model_roots); do
-		find -L "$r" -maxdepth 5 -type f -iname '*.gguf' 2>/dev/null
-		find -L "$r" -maxdepth 5 -type f -name bcq.json 2>/dev/null | sed 's#/bcq.json$##'
-	done | grep -viE 'mmproj|(^|/)(old_)?mtp-[^/]*$|(^|/)dflash-[^/]*$|dflash2[^/]*$|-0000[2-9]-of-|-000[1-9][0-9]-of-|\.download(/|$)' |
+		find -L "$r" -name .found -prune -o -maxdepth 5 -type f -iname '*.gguf' -print 2>/dev/null
+		find -L "$r" -name .found -prune -o -maxdepth 5 -type f -name bcq.json -print 2>/dev/null | sed 's#/bcq.json$##'
+	done | grep -viE 'mmproj|(^|/)(old_)?mtp-[^/]*$|(^|/)(dflash|dspark)-[^/]*$|dflash2[^/]*$|dspark[^/]*$|/ple/|-0000[2-9]-of-|-000[1-9][0-9]-of-|\.download(/|$)' |
 	while read -r p; do
 		real=$(readlink -f "$p")
 		grep -qxF "$real" "$seen" && continue
 		echo "$real" >> "$seen"
 		printf '%s\t%s\n' "$p" "$(model_size_mib "$p")"
 	done
+	# other disks and home folders: what the last search found (first use
+	# without a search: search now). /root is only listed by the finder: the
+	# engines run as another user and can't read it.
+	[ -f "$MODEL_INDEX" ] || { [ -x "$FINDER" ] && "$FINDER" scan; }
+	[ -f "$MODEL_INDEX" ] || return 0
+	while IFS="$(printf '\t')" read -r p size real src; do
+		[ -e "$p" ] || continue
+		case $real in /root/*) continue ;; esac
+		grep -qxF "$real" "$seen" && continue
+		echo "$real" >> "$seen"
+		printf '%s\t%s\n' "$p" "$size"
+	done < "$MODEL_INDEX"
 }
 
-# Mount every unmounted data partition read-only under /media/<label>.
-# Quiet; echoes how many were mounted.
+# Mount drives that aren't mounted yet (moraine-drives does it at boot and
+# on plugging in as well) and look for models on them. Echoes how many.
 automount_drives() {
-	local dev name type label n=0
-	for dev in /dev/sd[a-z][0-9]* /dev/sd[a-z] /dev/nvme*n*p[0-9]* /dev/mmcblk*p[0-9]*; do
-		[ -b "$dev" ] || continue
-		grep -qs "^$dev " /proc/mounts && continue
-		type=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
-		case $type in vfat|exfat|ext4|ext3|ext2|ntfs|xfs|btrfs) ;; *) continue ;; esac
-		label=$(blkid -o value -s LABEL "$dev" 2>/dev/null)
-		case $label in MORAINE|moraine-root) continue ;; esac
-		name=$(echo "${label:-${dev##*/}}" | tr -c 'A-Za-z0-9._-\n' '_')
-		mkdir -p "/media/$name"
-		[ "$type" = ntfs ] && type=ntfs3
-		if mount -o ro -t "$type" "$dev" "/media/$name" 2>/dev/null; then
-			n=$((n + 1))
-		else
-			rmdir "/media/$name" 2>/dev/null
-		fi
-	done
-	echo "$n"
+	local n
+	n=$("$DRIVES" mount 2>/dev/null)
+	[ "${n:-0}" -gt 0 ] 2>/dev/null && "$FINDER" scan
+	echo "${n:-0}"
 }
 
 copy_to_models() {   # path → copies (with progress) and updates M_PATH
@@ -917,7 +957,7 @@ copy_to_models() {   # path → copies (with progress) and updates M_PATH
 	*) files=$src ;;
 	esac
 	(
-		for f in $files; do cp -r "$f" "$MODEL_DIR/" & done   # -r: BCQ folders
+		for f in $files; do cp -rL "$f" "$MODEL_DIR/" & done   # -r: BCQ folders, -L: finder links
 		while [ -n "$(jobs -p)" ]; do
 			cur=0; for f in $files; do s=$(du -sm "$MODEL_DIR/${f##*/}" 2>/dev/null | cut -f1); cur=$((cur + ${s:-0})); done
 			echo $((cur * 100 / (size + 1))); sleep 1
@@ -926,26 +966,6 @@ copy_to_models() {   # path → copies (with progress) and updates M_PATH
 	) | d --title "Copying" --gauge "Copying $(basename "$src") to /models ..." 8 70 0
 	M_PATH="$MODEL_DIR/$(basename "$src")"
 	sync
-}
-
-# Mount the drive holding $1 at boot (fstab, read-only, nofail) so the
-# model can stay on the USB drive.
-mount_at_boot() {
-	local path="$1" mp dev uuid type
-	mp=$(df -P "$path" | awk 'NR==2 { print $6 }')
-	dev=$(df -P "$path" | awk 'NR==2 { print $1 }')
-	uuid=$(blkid -o value -s UUID "$dev" 2>/dev/null)
-	type=$(blkid -o value -s TYPE "$dev" 2>/dev/null)
-	[ -n "$uuid" ] && [ -n "$mp" ] || { msg "Could not identify the drive holding this file." "Mount at boot"; return 1; }
-	[ "$type" = ntfs ] && type=ntfs3
-	backup /etc/fstab
-	grep -v " $mp " /etc/fstab > "$TMP/fstab"
-	# noauto: USB drives often enumerate after localmount runs; the
-	# llama-server service mounts this entry itself and waits for it.
-	printf 'UUID=%s  %s  %s  ro,noauto  0 0\n' "$uuid" "$mp" "$type" >> "$TMP/fstab"
-	cat "$TMP/fstab" > /etc/fstab
-	mkdir -p "$mp"
-	return 0
 }
 
 # Height for a dialog menu list: all items if they fit, else scroll.
@@ -1009,23 +1029,24 @@ step_model() {
 			[ "$p" = "$M_PATH" ] && def=$i
 			set -- "$@" "$i" "$(printf '%-40.40s %9s  %s' "$(model_label_bcq "$p")" "$(hmib "$size")" "$(place_of "$p")")"
 		done < "$list"
-		[ "$n" -eq 0 ] && set -- "none" "(no models found - copy .gguf files (or BCQ folders) to /models, or use a USB drive)"
+		[ "$n" -eq 0 ] && set -- "none" "(nothing here yet - download one, copy one to /models, or plug in a drive)"
 		set -- "$@" \
 			"-" "-----------------------------------------------" \
-			"R" "Rescan (after plugging in a USB drive)" \
+			"R" "Search all drives again" \
 			"B" "Browse folders..." \
 			"D" "Download (Hugging Face search or URL)..."
 
 		choice=$(d --title "Step 1/7: Choose a model" --cancel-label "Back" \
 			${def:+--default-item "$def"} --menu \
-"$n model(s) found in /models and on USB drives$( [ "$drives" -gt 0 ] && echo " ($drives drive(s) mounted read-only)").
+"$n model(s) found in /models and on the other drives$( "$FINDER" state 2>/dev/null | grep -q running=yes && echo " (still searching)").
 GPU memory for llama.cpp: $(hmib "$(gpu_budget_mib)")
 
 $(printf '     %-40s %9s  %s' "MODEL" "SIZE" "WHERE")" $(menu_dims 4 $(( $# / 2 )) 78) "$@") || return 1
 
 		case $choice in
 		none|-) continue ;;
-		R) n=$(automount_drives); drives=$((drives + n)); continue ;;
+		R) d --infobox "Searching every drive for models ..." 3 44
+		   "$DRIVES" mount >/dev/null 2>&1; "$FINDER" scan; continue ;;
 		B) browse_models / || continue ;;
 		D) downloads_menu; continue ;;
 		*) M_PATH=$(sed -n "${choice}p" "$list" | cut -f1) ;;
@@ -1040,19 +1061,16 @@ format$(p36_installed || echo ", and PreonStar is not installed")." "Model"
 			continue
 		fi
 
-		# A model on a separate drive must be mounted at boot for the service.
+		# Models on another drive run from there (the drive is mounted at
+		# every boot); a copy in /models doesn't depend on it.
 		case $(readlink -f "$M_PATH") in
 		/srv/models/*|/models/*) ;;
 		*)
-			p=$(d --title "Model on a separate drive" --menu \
-"$(model_label "$M_PATH") is on $(place_of "$M_PATH"). llama-server starts at
-boot, so the file has to be there at boot too." 0 0 0 \
-				copy  "Copy it to /models on this drive (recommended)" \
-				mount "Keep it there and mount that drive at boot (read-only)") || continue
-			case $p in
-			copy)  copy_to_models "$M_PATH" || continue ;;
-			mount) mount_at_boot "$M_PATH" || continue ;;
-			esac ;;
+			p=$(d --title "Model on another drive" --menu \
+"$(model_label "$M_PATH") is on $(place_of "$M_PATH").$(on_usb "$M_PATH" && printf '\nThat is a USB drive: loading is slower, and models that read from disk\nwhile they generate (NVMe mode, n-gram tables) much slower.')" 0 0 0 \
+				use   "Use it where it is (keep the drive plugged in)" \
+				copy  "Copy it to /models first") || continue
+			[ "$p" = copy ] && { copy_to_models "$M_PATH" || continue; } ;;
 		esac
 
 		# Load mode default: O_DIRECT (no page-cache copy) is ideal on NVMe,
@@ -1123,7 +1141,7 @@ step_ctx() {
 	for ctx in 2048 4096 8192 16384 32768 49152 65536 98304 131072 196608 262144; do
 		[ "$ctx" -gt "$max" ] && break
 		kv=$(kv_mib "$ctx" "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f1)
-		if [ "$kv" -le "$avail" ]; then mark="fits"; else mark="TOO BIG"; fi
+		if [ "$kv" -le "$avail" ]; then mark="fits"; else mark="over budget"; fi
 		set -- "$@" "$ctx" "$(printf 'KV %9s   %s' "$(hmib "$kv")" "$mark")"
 	done
 	note=$(kv_mib 1024 "${M_KV%/*}" "${M_KV#*/}" | cut -d' ' -f2-)
@@ -1264,8 +1282,12 @@ llama_args() {
 		# NVMe mode: the preset sets the KV cache (q8_0), the prompt batch
 		# and the context cap; the launcher sizes the expert cache. One slot.
 		a="-ngl 999 -fa on -np 1 -lm $M_LM -lzm on --cache-ram 0 --jinja"
-		a="$a --nvme-mode on --moe-preset ${M_PRESET:-balanced}"
-		[ "$M_MOEWARM" = on ] && a="$a --moe-warm on"
+		case ${M_PRESET:-balanced} in
+		quality-fast) a="$a --nvme-mode on --moe-preset quality --moe-route-bias 1" ;;
+		*)            a="$a --nvme-mode on --moe-preset ${M_PRESET:-balanced}" ;;
+		esac
+		# "idle": answer at once, reload last time's experts while nobody asks
+		if [ "$M_MOEWARM" = on ]; then a="$a --moe-warm idle"; else a="$a --moe-warm off"; fi
 	else
 		a="-ngl 999 -fa $M_FA -np $M_NP -ub $M_UB -lm $M_LM -lzm on --cache-ram 0"
 		a="$a -ctk ${M_KV%/*} -ctv ${M_KV#*/} --jinja"
@@ -1599,6 +1621,7 @@ wz_skip() { [ "$WZ_DIR" = fwd ]; }
 step_engine() {
 	local k v def name
 	k=$(q36_model_kind)
+	[ -n "$MI_BCQ" ] && { engine_set p36; return 0; }      # PreonStar's own format
 	set --
 	star_ok q36 && set -- "$@" q36 "QuarkStar  - this model family only, fast"
 	star_ok p36 && set -- "$@" p36 "PreonStar  - QuarkStar fork, BC-250 tuned"
@@ -1633,7 +1656,7 @@ QuarkStar: no API keys (swap mode adds them), no built-in web chat." 0 0 0 \
 	if [ "$k" = flash ]; then
 		v=$(d --title "Inference engine" --default-item q36 --menu \
 "Qwen3.8 Flash Next is about 50 GB (22 GB of transformer weights plus
-28.8 GB of n-gram tables): far more than this board's memory.
+28.8 GB of n-gram tables). It lives on the drive; the GPU borrows it.
 
 QuarkStar runs it with SSD streaming, reading weights and n-grams from
 disk for every token (~2.4 tokens/s on one board with a fast NVMe SSD).
@@ -1649,15 +1672,14 @@ the model on the M.2 NVMe drive; from a USB stick they are much slower." 0 0 0 \
 	fi
 	def=${M_ENGINE:-llama}
 	if [ "$k" = qwen4 ]; then
-		if [ -n "$MI_BCQ" ]; then engine_set p36; return 0; fi
 		star_ok p36 && [ "$def" = llama ] && def=p36
 		v=$(d --title "Inference engine" --default-item "$def" --menu \
 "Qwen4-35B-A3B (a 35B mixture-of-experts model, 3B active) runs on all
 three engines. Its second GGUF part is an 11 GB n-gram table that every
 engine reads from disk, a few rows per token.
 
-PreonStar is the fastest here: ~1,200 tokens/s prefill and ~95 tokens/s
-generation, ~140 with speculative decoding (its BCQ format; APEX GGUFs
+PreonStar is the fastest here: ~1,000 tokens/s prefill and ~105 tokens/s
+generation, ~150 with speculative decoding (its BCQ format; APEX GGUFs
 run too, with mtp-*.gguf as the draft head). QuarkStar runs unsloth's
 UD-IQ2_XXS with its built-in draft head. llama.cpp runs any Qwen4 GGUF
 (b12969 and later).
@@ -1677,7 +1699,7 @@ all three engines here.
 PreonStar has dedicated Inkling kernels for this board: its project
 measured ~84 tokens/s generation and ~750 tokens/s prefill on one
 BC-250 (APEX-I quants), against ~47 tokens/s for llama.cpp. QuarkStar
-added Inkling support in November 2026 (UD-IQ3_XXS).
+runs the GSQ-RCO IQ3_S file.
 
 llama.cpp runs any Inkling GGUF; since December 2026 its Vulkan backend
 handles Inkling's relative-position bias natively (no extra memory).
@@ -1715,27 +1737,29 @@ second copy on a USB drive, in a models/ folder, is read alongside the
 NVMe copy automatically.)"
 	v=$(d --title "Step 2/7: NVMe mode ($(model_label "$M_PATH"))" --cancel-label "Back" \
 		--default-item "${M_PRESET:-balanced}" --menu \
-"This mixture-of-experts model is $(hmib "$(model_size_mib "$M_PATH")"): more than this board's
-memory. llama.cpp-bc250 runs it in NVMe mode: every layer runs on the
-GPU, and the routed experts stay on the drive and are read into a GPU
-expert cache when a token needs them. The cache is sized from the
-memory that is free when the model loads.
+"This mixture-of-experts model is $(hmib "$(model_size_mib "$M_PATH")"). llama.cpp-bc250 runs it in
+NVMe mode: every layer on the GPU, the routed experts on the drive,
+fetched into a GPU expert cache when a token asks for them. The cache
+takes whatever memory is free.
 
-The presets choose how many corners get cut (all keep the KV cache in
-q8_0; the context is capped at 32K, 64K for quality).
-On the board: NemoChonk-Nano 11.3 / 6.8 / 3.7 tokens/s (balanced /
-quality / quality-exact), Flash Next ~16 / 13.5 / 4.5.$usb" 0 0 0 \
+The presets choose how closely the full model is followed.
+Measured on a board (tokens/s, with a second copy on a USB drive):
+  NemoChonk-Nano, Omko's IQ3_XXS   28 balanced, 25 quality-fast, 18-21 quality
+  NemoChonk-Nano, UD-Q4_K_XL       18 balanced, 14 quality
+  Qwen3.8 Flash Next               ~16 balanced, 10-13 quality$usb" 0 0 0 \
 		balanced      "default: cached understudies for experts still on disk" \
-		quality       "closer to the full model, ~40% slower" \
+		quality-fast  "quality, with more understudies" \
+		quality       "closer to the full model" \
 		quality-exact "every expert the router's own pick, slowest" \
 		fast          "3 experts per token") || return 1
 	M_PRESET=$v
 	c=$( [ "$M_CTX" = auto ] && echo 0 || echo "$M_CTX")
 	v=$(d --title "NVMe mode: context and warm start" --cancel-label "Back" --form \
-"Context: 0 = the preset's cap (32K; 64K for quality). A bigger one is
-honored, and the expert cache gives up the memory for it (slower).
-Warm start: reload the experts that were cached last time when the model
-loads (first reply ~14 instead of ~8.5 tokens/s; ~15 s longer start)." 0 0 0 \
+"Context: 0 = the preset's cap (64K for NemoChonk; Flash Next 32K, 64K
+with quality). A bigger one is honored, and the expert cache gives up
+the memory for it (slower).
+Warm start: right after the start, while nobody is asking anything, read
+back the experts that were cached last time (quicker first reply)." 0 0 0 \
 		"Context (0 = cap):"   1 1 "$c"                          1 22 8 7 \
 		"Warm start (on/off):" 2 1 "${M_MOEWARM:-on}"            2 22 4 3) || return 1
 	c=$(echo "$v" | sed -n 1p | tr -d ' ')
@@ -1819,7 +1843,7 @@ not set up yet." 14 76 1 \
 		v=$(d --title "Step 4/7: $e options" --cancel-label "Back" --separate-output --checklist \
 "Space toggles, Enter continues." 16 76 4 \
 			mtp  "Speculative decoding (MTP head): faster replies" "$Q_MTP" \
-			ssd  "SSD streaming: keep MoE experts on disk (big models)" "$Q_SSD" \
+			ssd  "SSD streaming: read MoE experts from disk" "$Q_SSD" \
 			warm "Warm weights at start: slower start, no first-use stalls" "$Q_WARM") || return 1
 		Q_MTP=off Q_SSD=off Q_WARM=off
 		for k in $v; do
@@ -1926,6 +1950,7 @@ llama_wizard() {   # [profile [new]]  edit a profile, or start a new one
 	local step=1 model kv tot budget ctxs pname=$1 name kvwhere
 	if [ -n "$pname" ]; then state_load "$(profile_file "$pname")"
 	elif [ "$2" = new ]; then state_load; P_NAME= M_ALIAS=   # alias follows the new model
+	elif [ "$2" = found ]; then state_load "$TMP/found.state"; P_NAME= M_ALIAS=   # from the model search
 	else state_load; fi
 	if [ -n "$M_PATH" ] && model_exists "$M_PATH"; then
 		model_meta "$M_PATH"
@@ -1976,7 +2001,7 @@ llama_wizard() {   # [profile [new]]  edit a profile, or start a new one
 			if d --title "Summary" --yes-label "Save" --no-label "Back" --yesno \
 "Engine:    $(engine_label)
 Model:     $M_PATH
-Vision:    ${M_MMPROJ:+$(basename "$M_MMPROJ")}${M_MMPROJ:-off}
+Vision:    $( [ -n "$M_MMPROJ" ] && basename "$M_MMPROJ" || echo off)
 Context:   $ctxs tokens, KV $M_KV$( star && echo ", ${Q_SESS:-1} session(s), MTP $Q_MTP" || echo ", $M_NP slot(s)")
 Estimate:  weights $(hmib "$model") + KV $kv$kvwhere + compute ~$(hmib "$cmp")
            = $tot of $(hmib "$budget") GPU memory
@@ -2225,7 +2250,7 @@ The next request loads it again." 0 0 "$(swap_ttl)") || return 0
 		return 0
 	fi
 	[ "$m" = "$cur" ] && return 0
-	[ -n "$(profile_list)" ] || { msg "Create a profile first (LLM server setup)." "Server mode"; return 0; }
+	[ -n "$(profile_list)" ] || { msg "Create a profile first." "Server mode"; return 0; }
 	if [ "$m" = swap ]; then
 		err=$(gen_swap_yaml "$(profile_active)") || { msg "Could not write the llama-swap configuration:
 $err" "Server mode"; return 0; }
@@ -2503,18 +2528,18 @@ dl_watch() {   # name
 		rate=$(dl_kv "$n" rate); eta=$(dl_kv "$n" eta)
 		is_uint "$have" || have=0; is_uint "$total" || total=0; is_uint "$rate" || rate=0
 		case $st in
-		downloading|starting|checking|pruning) ;;
+		downloading|starting|checking|pruning|copying) ;;
 		done)   if [ "$(dl_kv "$n" kind)" = prune ]; then
 				msg "$n written ($(mibs "$have")).
 $(dl_kv "$n" message)
 
 The original is unchanged. Use the new file in a profile (llama.cpp or
-PreonStar; QuarkStar needs the full vocabulary): Model profiles." "Vocabulary pruned"
+PreonStar; QuarkStar needs the full vocabulary)." "Vocabulary pruned"
 			else
 				msg "$n downloaded ($(mibs "$have")).
 $(dl_kv "$n" message)
 
-Use it in a profile: Model profiles -> New profile." "Download finished"
+Use it: New profile in the main menu." "Download finished"
 			fi; return 0 ;;
 		'')     msg "The download of $n did not start." "Download"; return 1 ;;
 		*)      msg "$n: $st
@@ -2703,6 +2728,7 @@ Retry? A partial download resumes where it stopped." "Download"; then
 				url)   dl_start -d "$dd" url "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
 				hfrepo) dl_start -d "$dd" hfrepo "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
 				prune) dl_start prune "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" ;;
+				copy)  dl_start copy "$(dl_kv "$c" a1)" ;;
 				*)     dl_start -d "$dd" hf "$(dl_kv "$c" a1)" "$(dl_kv "$c" a2)" "$(dl_kv "$c" total)" ;;
 				esac
 			fi ;;
@@ -2729,13 +2755,12 @@ Leave empty to remove the saved token." 0 74) || return 0
 # The two vision projectors share a file name upstream, so they are saved
 # under model-specific names.
 Q36_MODELS='q2|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|Qwen3.6-35B-A3B-IQ2XXS-Q2K-Q8.gguf|11511|Qwen3.6-35B-A3B MoE, Q2 + MTP head (default)
-27b|https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ3_S.gguf|Qwen3.8-27B-UD-IQ3_S.gguf|11483|Qwen3.8-27B dense, UD-IQ3_S
-27bs|https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|9959|Qwen3.8-27B dense, GSQ-RCO IQ3_XXS + MTP (smaller)
+27bs|https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF/resolve/main/Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf|9959|Qwen3.8-27B dense, GSQ-RCO IQ3_XXS + MTP head
 v36|https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf|Qwen3.6-35B-A3B-mmproj-F16.gguf|858|Vision projector for Qwen3.6-35B-A3B
 v38|https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/mmproj-F16.gguf|Qwen3.8-27B-mmproj-F16.gguf|885|Vision projector for Qwen3.8-27B
 q4|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf|Qwen3.6-35B-A3B-IQ4XS-Q4K-Q8.gguf|19511|Qwen3.6-35B-A3B MoE, Q4 (SSD streaming, needs a fast SSD)
 flash|https://huggingface.co/Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf/resolve/main/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|48434|Qwen3.8 Flash Next, 2 parts (SSD streaming, very slow, fast SSD only)
-ink|https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ3_XXS.gguf|Inkling-2-Mini-UD-IQ3_XXS.gguf|11123|Inkling 2 Mini, UD-IQ3_XXS (the QuarkStar project file)
+ink|https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/main/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf|Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf|10896|Inkling 2 Mini, GSQ-RCO IQ3_S (the QuarkStar project file)
 vink|https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf|Inkling-2-Mini-mmproj-F16.gguf|610|Vision projector for Inkling 2 Mini (F16)
 qw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|22312|Qwen4-35B-A3B, UD-IQ2_XXS + MTP head, 2 parts (11 GB n-grams on disk)
 vqw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf|Qwen4-35B-A3B-mmproj-F16.gguf|857|Vision projector for Qwen4-35B-A3B (F16)
@@ -2745,7 +2770,9 @@ musevq|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmp
 
 # Files for llama.cpp-bc250's special paths: NVMe mode (NemoChonk-Nano,
 # the GGUFs its project tested) and Muse Glimmer 1.5 with vision.
-LLAMA_MODELS='nc|https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf|NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf|50909|NemoChonk-Nano 95B-A7B, MXFP4_MOE, 2 parts (NVMe mode)
+LLAMA_MODELS='ncom|https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ3_XXS-41.4GB.gguf|NemoChonk-Nano-95B-A7B-Preview-llama_cpp-OM-IQ3_XXS-41.4GB.gguf|39530|NemoChonk-Nano 95B-A7B, Omko IQ3_XXS (fastest, recommended; NVMe mode)
+ncvis|https://huggingface.co/omko-ai/NemoChonk-Nano-95B-A7B-Preview-llama_cpp-GGUF/resolve/main/mmproj-NemoChonk-Nano-95B-A7B-Preview-llama_cpp-Q8_0-1.8GB.gguf|mmproj-NemoChonk-Nano-95B-A7B-Preview-llama_cpp-Q8_0-1.8GB.gguf|1743|Vision projector for NemoChonk-Nano (Q8_0; takes expert-cache memory)
+nc|https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-GGUF/resolve/main/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf|NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf|50909|NemoChonk-Nano 95B-A7B, MXFP4_MOE, 2 parts (NVMe mode)
 ncud|https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/main/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf|NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf|50908|NemoChonk-Nano 95B-A7B, unsloth UD-Q4_K_XL, 2 parts (NVMe mode)
 muse|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf|Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf|12516|Muse Glimmer 1.5 30B, unsloth UD-IQ3_XXS (also QuarkStar)
 musevis|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf|mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf|1960|Vision projector for Muse Glimmer 1.5 (Q8_0, images and video)'
@@ -2754,10 +2781,12 @@ musevis|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mm
 # github.com/Trecto34/bcq-quant; IsValorum APEX quants). PreonStar also loads QuarkStar's Qwen3.6 Q2 and Qwen3.8-27B
 # UD-IQ3_S files. A URL of hfrepo:OWNER/REPO is a whole repository,
 # downloaded as the folder NAME.
-P36_MODELS='bcq|hfrepo:Trecto/Qwen4-35B-A3B-BCQ|Qwen4-35B-A3B-BCQ|23714|Qwen4-35B-A3B, BCQ folder + MTP (fastest; 11 GB n-grams on disk)
-bcqtc|hfrepo:Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ|ThinkingCap-Qwen4-35B-A3B-BCQ|23714|ThinkingCap (Qwen4 finetune, ~29% fewer thinking tokens), BCQ
-bcqab|hfrepo:Trecto/Qwen4-35B-A3B-abliterated-BCQ|Qwen4-35B-A3B-abliterated-BCQ|23888|Qwen4-35B-A3B abliterated (uncensored), BCQ
-bcqub|hfrepo:Trecto/Qwen4-35B-A3B-Unbound-BCQ|Qwen4-35B-A3B-Unbound-BCQ|23701|Qwen4-35B-A3B Unbound v1.3 (uncensored finetune), BCQ
+P36_MODELS='bcq|hfrepo:Trecto/Qwen4-35B-A3B-BCQ|Qwen4-35B-A3B-BCQ|24497|Qwen4-35B-A3B, BCQ folder + MTP (fastest; 11 GB n-grams on disk)
+bcqsw|hfrepo:Trecto/Swift-Qwen4-35B-A3B-BCQ|Swift-Qwen4-35B-A3B-BCQ|24497|Swift (Qwen4 finetune), BCQ
+bcqink|hfrepo:Trecto/Inkling-2-Mini-BCQ|Inkling-2-Mini-BCQ|12971|Inkling 2 Mini, BCQ folder
+bcqtc|hfrepo:Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ|ThinkingCap-Qwen4-35B-A3B-BCQ|24497|ThinkingCap (Qwen4 finetune, ~29% fewer thinking tokens), BCQ
+bcqab|hfrepo:Trecto/Qwen4-35B-A3B-abliterated-BCQ|Qwen4-35B-A3B-abliterated-BCQ|24497|Qwen4-35B-A3B abliterated (uncensored), BCQ
+bcqub|hfrepo:Trecto/Qwen4-35B-A3B-Unbound-BCQ|Qwen4-35B-A3B-Unbound-BCQ|24497|Qwen4-35B-A3B Unbound v1.3 (uncensored finetune), BCQ
 q4nano|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF/resolve/main/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-00001-of-00002.gguf|Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-00001-of-00002.gguf|22660|Qwen4-35B-A3B GGUF, APEX NanoPlus-V3, 2 parts
 q4micro|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-GGUF/resolve/main/Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-00001-of-00002.gguf|Qwen4-35B-A3B-VAL-APEX-MicroPlus-V3-00001-of-00002.gguf|21098|Qwen4-35B-A3B GGUF, APEX MicroPlus-V3 (smaller), 2 parts
 q4mtp|https://huggingface.co/IsValorum/Qwen4-35B-A3B-VAL-APEX-NanoPlus-V3-GGUF/resolve/main/mtp-Qwen4-35B-A3B-Q4_0.gguf|mtp-Qwen4-35B-A3B-Q4_0.gguf|1145|MTP draft head for the Qwen4 APEX GGUFs (Q4_0)
@@ -2788,7 +2817,7 @@ Free space in /models: $(mibs "$(free_bytes)")" 0 0 0 "$@") || return 0
 		url=$(echo "$line" | cut -d'|' -f2); name=$(echo "$line" | cut -d'|' -f3); size=$(echo "$line" | cut -d'|' -f4)
 		[ -e "$MODEL_DIR/$name" ] && { msg "$name is already in /models." "$title"; continue; }
 		[ $((size + 64)) -lt $(( $(free_bytes) / 1048576 )) ] || { msg "Not enough space in /models: $(mibs "$(free_bytes)") free, about $size MiB needed." "$title"; continue; }
-		case $c in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud)
+		case $c in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud|ncom)
 			# streamed while generating: where it lands decides the speed
 			on_usb "$MODEL_DIR" && { yesno "/models is on a USB drive. This model is read from disk while it
 generates, and USB sticks are slow at that: expect it to be slow.
@@ -2874,11 +2903,10 @@ downloads_menu() {
 background and are also shown on the admin web page." 0 0 0 \
 			hf    "Search Hugging Face" \
 			url   "Download from a URL" \
-			llama "llama.cpp-bc250 models (NemoChonk-Nano, Muse Glimmer 1.5)" \
-			q36   "QuarkStar models (Qwen4, Muse Glimmer, Flash Next, Inkling, Qwen3.x)" \
-			p36   "PreonStar models (Qwen4 BCQ, Inkling 2 Mini APEX-I, Qwen)" \
-			prune "Shrink a model's vocabulary (English/Latin only)" \
-			list  "Downloads: progress, cancel, retry" \
+			llama "For llama.cpp:  NemoChonk-Nano, Muse Glimmer 1.5" \
+			q36   "For QuarkStar:  Qwen4, Muse Glimmer, Flash Next, Inkling, Qwen3.x" \
+			p36   "For PreonStar:  Qwen4 BCQ, Inkling 2 Mini, Qwen3.x" \
+			list  "Progress: running and finished downloads" \
 			token "Hugging Face token (gated models): $( [ -s "$HF_TOKEN_FILE" ] && echo saved || echo none)") || return 0
 		case $c in
 		hf)    hf_search ;;
@@ -2886,7 +2914,6 @@ background and are also shown on the admin web page." 0 0 0 \
 		llama) engine_downloads llama ;;
 		q36)   engine_downloads q36 ;;
 		p36)   engine_downloads p36 ;;
-		prune) prune_menu ;;
 		list)  downloads_list ;;
 		token) hf_token ;;
 		esac
@@ -2942,6 +2969,7 @@ https://github.com/$(sed -n 's/^UPDATE_REPO=//p' /etc/moraine/update.conf 2>/dev
 		latest=$(upd_kv "$st" latest); avail=$(upd_kv "$st" available); err=$(upd_kv "$st" error)
 		trial=$(upd_kv "$st" trial); checked=$(upd_kv "$st" checked)
 		last=; [ -n "$checked" ] && last=$(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)
+		[ "$(upd_kv "$st" last_result)" = failed ] && err="${err:+$err; }Moraine $(upd_kv "$st" last_version) was installed but did not come up"
 		set -- check "Check GitHub for a new release"
 		[ "$avail" = yes ] && set -- "$@" install "Install Moraine $latest"
 		[ "$avail" = no ] && [ -n "$latest" ] && set -- "$@" reinstall "Reinstall Moraine $latest into the other slot"
@@ -2953,7 +2981,7 @@ Other slot: ${other:+Moraine $other}${other:-empty}
 Latest release: ${latest:-not checked yet}${last:+ (checked $last)}${err:+
   $err}${trial:+
 
-A trial boot is set up: $trial}
+A trial start is set up: $(printf %s "$trial" | sed 's/^slot=\([ab]\).* version=\([^ ]*\).*/Moraine \2, slot \1/')}
 
 An update goes into the other slot (the running system is not touched),
 keeps your settings, models and profiles, and boots once. If the new
@@ -2980,6 +3008,73 @@ Reboot now?" "System update" && { clear; reboot; exit 0; }
 			"$UPDATE_BIN" log 60 > "$TMP/upd" 2>&1
 			[ -s "$TMP/upd" ] || echo "(nothing yet)" > "$TMP/upd"
 			d --title "Update log" --textbox "$TMP/upd" 0 0 || true ;;
+		esac
+	done
+}
+
+# ================================================= drives, model search ==
+drives_menu() {
+	local c uuid line mode mp err auto
+	while :; do
+		d --infobox "Looking at the drives ..." 3 32
+		"$DRIVES" list > "$TMP/drives" 2>/dev/null
+		auto=yes; grep -qx AUTOMOUNT=no /etc/moraine/drives.conf 2>/dev/null && auto=no
+		set --
+		while IFS="$(printf '\t')" read -r dev uuid label type bus size free mode mp note; do
+			[ "$label" = - ] && label=${dev#/dev/}
+			set -- "$@" "$uuid" "$(printf '%-18.18s %-5s %-5s %9s  %s' "$label" "$bus" "$type" "$(hmib "$size")" \
+				"$(case $mode in ro) echo "read-only, $mp" ;; rw) echo "writable, $(hmib "$free") free, $mp" ;; off) echo "not mounted" ;; *) echo "$note" ;; esac)")"
+		done < "$TMP/drives"
+		[ $# -eq 0 ] && set -- none "(no other drives; plug one in, it is mounted by itself)"
+		c=$(d --title "Drives" --cancel-label "Back" --menu \
+"Other disks in the box are mounted under /media at boot and when you
+plug them in: read-only, until you allow writing here. Models are picked
+up from all of them.
+This system's own data partition (/models, /home): $(df -Pm /srv/models | awk 'NR==2 { printf "%.0f of %.0f GiB free", $4/1024, $2/1024 }')" 0 0 0 "$@" \
+			"-" "------------------------------" \
+			auto "Mount drives automatically: $auto" \
+			rescan "Look again") || return 0
+		case $c in
+		-|none) continue ;;
+		rescan) "$DRIVES" mount >/dev/null 2>&1; continue ;;
+		auto) "$DRIVES" auto "$( [ $auto = yes ] && echo no || echo yes)"; continue ;;
+		esac
+		line=$(awk -F'\t' -v u="$c" '$2 == u { print; exit }' "$TMP/drives")
+		mode=$(printf %s "$line" | cut -f8)
+		mode=$(d --title "Drive $(printf %s "$line" | cut -f3)" --default-item "$mode" --menu \
+"$(printf %s "$line" | cut -f1), $(printf %s "$line" | cut -f4), $(hmib "$(printf %s "$line" | cut -f6)") on $(printf %s "$line" | cut -f5). Remembered for the next boot." 0 0 0 \
+			ro  "Read-only: use the models on it, change nothing" \
+			rw  "Writable: downloads and copies may go there too" \
+			off "Unmount it and leave it alone") || continue
+		err=$("$DRIVES" "$mode" "$c" 2>&1) || msg "$err" "Drive"
+	done
+}
+
+find_models_menu() {
+	local c p
+	while :; do
+		d --infobox "Searching every drive for models ..." 3 44
+		"$DRIVES" mount >/dev/null 2>&1
+		"$FINDER" scan
+		set --
+		c=0
+		while IFS="$(printf '\t')" read -r p size real src; do
+			c=$((c + 1))
+			set -- "$@" "$c" "$(printf '%-44.44s %9s  %s' "$(model_label "$p")" "$(hmib "$size")" "$(place_of "$real")$( case $src in ollama) echo " (Ollama)" ;; lmstudio) echo " (LM Studio)" ;; hf) echo " (HF cache)" ;; bcq) echo " (BCQ)" ;; esac)")"
+		done < "$MODEL_INDEX"
+		[ $c -eq 0 ] && { msg "No models outside /models. Every drive was searched, including LM
+Studio, Hugging Face and Ollama folders." "Find models"; return 0; }
+		c=$(d --title "Models on other drives" --cancel-label "Back" --menu \
+"$c found outside /models. Pick one to use or copy it." $(menu_dims 1 $(( $# / 2 )) 90) "$@") || return 0
+		p=$(sed -n "${c}p" "$MODEL_INDEX" | cut -f1)
+		case $(sed -n "${c}p" "$MODEL_INDEX" | cut -f3) in
+		/root/*) set -- copy "Copy it to /models (the engines can't read /root)" ;;
+		*) set -- profile "Create a profile that runs it from there" copy "Copy it to /models (in the background)" ;;
+		esac
+		c=$(d --title "$(model_label "$p")" --menu "$(readlink -f "$p")" 0 0 0 "$@") || continue
+		case $c in
+		profile) state_load; M_PATH=$p; ( state_save "$TMP/found.state" ); llama_wizard "" found; return 0 ;;
+		copy) dl_start copy "$p" && dl_watch "$(basename "$p")" ;;
 		esac
 	done
 }
@@ -3121,7 +3216,7 @@ llama-server keeps running." "Drive speed test" || return
 		echo
 		if [ "$rate" -gt $((drate * 3 / 2)) ]; then
 			echo "Plain reads are clearly faster on this drive: use load mode 'none'"
-			echo "(LLM server setup, step 4)."; echo
+			echo "(profile wizard, step 4)."; echo
 		fi
 		[ "$rate" -lt 45 ] && echo "Even plain reads are at USB 2.0 speed. Check below whether the drive
 linked at 480 Mb/s (USB 2.0 port or stick) or 5 Gb/s (slow stick)." && echo
@@ -3144,7 +3239,7 @@ gpu_used_mib() {   # VRAM + GTT currently in use
 llama_start_now() {
 	local off
 	[ -r "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)" ] || {
-		msg "No usable model is configured yet. Run \"LLM server setup\" first." "LLM server"; return 1; }
+		msg "No usable model is configured yet. Create a profile first." "LLM server"; return 1; }
 	off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
 	: > /run/moraine-no-load-progress
 	rc-service llama-server start >/dev/null 2>&1
@@ -3185,7 +3280,7 @@ llama_boot_toggle() {
 		msg "llama-server will no longer start at boot.$(llama_running && printf '\n(It is still running now; stop it from the menu if you want.)')" "Start at boot"
 	else
 		[ -r "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)" ] || {
-			msg "No usable model is configured yet. Run \"LLM server setup\" first." "Start at boot"; return 0; }
+			msg "No usable model is configured yet. Create a profile first." "Start at boot"; return 0; }
 		rc-update add llama-server default >/dev/null 2>&1
 		msg "llama-server will start at boot." "Start at boot"
 	fi
@@ -3233,8 +3328,97 @@ change_password() {
 
 # ============================================================== main ======
 
+# Hints under the menus change with the state of the box.
+menu_header() {
+	local a
+	a=$(profile_active)
+	if llama_running; then printf 'LLM server:  running%s\n' "${a:+, profile $a}"
+	else printf 'LLM server:  stopped%s\n' "${a:+ (profile $a)}"; fi
+	printf 'GPU memory:  %s of %s in use\n' "$(hmib "$(gpu_used_mib)")" "$(hmib "$(gpu_budget_mib)")"
+	printf 'Addresses:   http://%s:%s/v1  (API)\n             http://%s:%s/  (admin page)\n' \
+		"$(hostname)" "$(conf_get "$LLAMA_CONF" LLAMA_PORT)" "$(hostname)" "$(conf_get /etc/conf.d/moraine-admin ADMIN_PORT)"
+}
+
+server_menu() {
+	local c
+	while :; do
+		c=$(d --title "LLM server" --cancel-label "Back" --menu "$(menu_header)" $(menu_dims 4 4 0) \
+			run  "$(llama_running && echo "Stop it and unload the model" || echo "Start it")" \
+			boot "Start at boot: $(llama_enabled && echo yes || echo no)" \
+			mode "Serve: $( [ "$(server_mode)" = swap ] && echo "all profiles, picked per request (llama-swap)" || echo "one profile at a time")" \
+			log  "Server log") || return 0
+		case $c in
+		run)  llama_run_toggle ;;
+		boot) llama_boot_toggle ;;
+		mode) server_mode_menu ;;
+		log)  tail -n 200 /var/log/llama-server.log > "$TMP/slog" 2>/dev/null
+		      [ -s "$TMP/slog" ] || echo "(empty: nobody has said anything yet)" > "$TMP/slog"
+		      d --title "Server log (last 200 lines)" --textbox "$TMP/slog" 0 0 ;;
+		esac
+	done
+}
+
+models_menu() {
+	local c
+	while :; do
+		c=$(d --title "Get models" --cancel-label "Back" --menu \
+"Models live in /models ($(mibs "$(free_bytes)") free) or on any other drive." $(menu_dims 1 4 0) \
+			dl    "Download (Hugging Face, recommended lists, any URL)" \
+			find  "Find models on the other drives" \
+			prune "Shrink a model's vocabulary (English/Latin only)" \
+			list  "Progress of downloads and copies") || return 0
+		case $c in
+		dl)    downloads_menu ;;
+		find)  find_models_menu ;;
+		prune) prune_menu ;;
+		list)  downloads_list ;;
+		esac
+	done
+}
+
+hardware_menu() {
+	local c
+	while :; do
+		c=$(d --title "GPU and memory" --cancel-label "Back" --menu \
+"Compute units and the memory pool change at the next reboot, clocks and
+voltage at once." $(menu_dims 2 4 0) \
+			cu      "Compute units: $( [ "$(cu_mode_current)" = 3 ] && echo "40 CU mode" || echo "stock 24 CU")" \
+			gov     "Clocks and voltage: up to $(gov_get frequency-range max) MHz" \
+			mem     "Memory pool for the GPU: $(hmib "$(gpu_budget_mib)")" \
+			monitor "Live monitor (amdgpu_top)") || return 0
+		case $c in
+		cu) cu_menu ;; gov) gov_menu ;; mem) gtt_menu ;; monitor) gpu_monitor ;;
+		esac
+	done
+}
+
+system_menu() {
+	local c
+	while :; do
+		c=$(d --title "System" --cancel-label "Back" --menu \
+"Moraine $(sed -n 's/^VERSION_ID=//p' /etc/os-release), up $(awk '{ d = int($1 / 86400); h = int($1 % 86400 / 3600); m = int($1 % 3600 / 60); printf "%s%dh %dm", (d ? d "d " : ""), h, m }' /proc/uptime)" $(menu_dims 1 7 0) \
+			update "System update" \
+			passwd "Change the root password" \
+			status "Status report" \
+			bench  "Benchmark the active profile" \
+			speed  "Drive read-speed test" \
+			reboot "Reboot" \
+			off    "Shut down") || return 0
+		case $c in
+		update) update_menu ;;
+		passwd) change_password ;;
+		status) status ;;
+		bench)  benchmark ;;
+		speed)  speed_test ;;
+		reboot) yesno "Reboot now?" "Reboot" && { clear; reboot; exit 0; } ;;
+		off)    yesno "Shut the board down? It will not wake up over the network, or for
+pleading. Only the power button works." "Shut down" && { clear; poweroff; exit 0; } ;;
+		esac
+	done
+}
+
 main_menu() {
-	local choice pend run boot
+	local choice pend
 	profile_migrate
 	if [ -e /etc/moraine/default-password ]; then
 		yesno "The root password is still the default (\"moraine\").
@@ -3245,52 +3429,29 @@ Change it now?" "Default password" && change_password
 	while :; do
 		pend=
 		[ -n "$NEED_REBOOT" ] && pend="$pend reboot"
-		[ -n "$RESTART_LLAMA" ] && pend="$pend restart-llama"
-		if llama_running; then run="LLM server: RUNNING - stop it and unload the model"
-		else run="LLM server: stopped - start it now"; fi
-		if llama_enabled; then boot="Start LLM server at boot: yes"
-		else boot="Start LLM server at boot: no"; fi
-		choice=$(d --title "Moraine" --cancel-label "Exit" --menu \
-"Configure the GPU and the LLM server. Settings are saved to the normal
-config files and applied at every boot.${pend:+
-
-Pending:$pend  ->  choose \"Apply\"}" 0 0 0 \
-			profile "Model profiles (active: $(profile_active || true))" \
-			mode    "Server mode: $(server_mode)$( [ "$(server_mode)" = swap ] && echo " (llama-swap, all profiles)")" \
-			llama   "LLM server setup (new profile wizard)" \
-			dl      "Download models (Hugging Face search, URL)" \
-			run     "$run" \
-			boot    "$boot" \
-			cu      "GPU compute units (40 CU mode, WGP masking)" \
-			gov     "GPU clocks & voltage (governor)" \
-			mem     "GPU memory pool (GTT)" \
-			bench   "Benchmark current model" \
-			speed   "Drive read-speed test (USB 2.0 vs 3.0)" \
-			monitor "GPU monitor (amdgpu_top: VRAM/GTT, clocks, load)" \
-			status  "Show status" \
-			passwd  "Change root password" \
-			update  "System update (Moraine $(sed -n 's/^VERSION_ID=//p' /etc/os-release))" \
-			apply   "Apply changes now") || {
+		[ -n "$RESTART_LLAMA" ] && pend="$pend restart-server"
+		set --
+		[ -n "$pend" ] && set -- apply "APPLY the changes you made (needs:$pend)"
+		choice=$(d --title "Moraine" --cancel-label "Exit" --menu "$(menu_header)" $(menu_dims 4 $((7 + $# / 2)) 0) "$@" \
+			new      "New profile: pick a model, get guided through the rest" \
+			profiles "Profiles: activate, edit, copy ($(profile_list | wc -l) saved)" \
+			server   "LLM server: start, stop, boot, serving mode" \
+			models   "Get models: download, or find them on your drives" \
+			drives   "Drives: other disks, read-only or writable" \
+			hardware "GPU and memory: compute units, clocks, memory pool" \
+			system   "System: update, password, benchmark, reboot") || {
 				if [ -n "$pend" ] && yesno "Apply pending changes before exit?
 (Saved settings are applied at next boot either way.)"; then apply_changes; fi
 				return 0; }
 		case $choice in
-		profile) profiles_menu ;;
-		mode)    server_mode_menu ;;
-		update)  update_menu ;;
-		llama)   llama_wizard "" new ;;
-		dl)      downloads_menu ;;
-		run)     llama_run_toggle ;;
-		boot)    llama_boot_toggle ;;
-		monitor) gpu_monitor ;;
-		cu)      cu_menu ;;
-		gov)     gov_menu ;;
-		mem)     gtt_menu ;;
-		bench)   benchmark ;;
-		speed)   speed_test ;;
-		status)  status ;;
-		passwd)  change_password ;;
-		apply)   apply_changes ;;
+		new)      llama_wizard "" new ;;
+		profiles) profiles_menu ;;
+		server)   server_menu ;;
+		models)   models_menu ;;
+		drives)   drives_menu ;;
+		hardware) hardware_menu ;;
+		system)   system_menu ;;
+		apply)    apply_changes ;;
 		esac
 	done
 }

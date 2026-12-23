@@ -51,7 +51,15 @@ grow_ab() {   # disk root-partition
 		# slot B exists (an update carried the marker away?): just fill
 		echo ", +" | sfdisk --no-reread --no-tell-kernel -q -N "$(cat /sys/class/block/"${dnode##*/}"/partition)" "$disk" >/dev/null 2>&1
 	fi
-	partx -u "$disk" >/dev/null 2>&1; partx -a "$disk" >/dev/null 2>&1
+	# Only the partitions that changed: "partx -u DISK" also drops and
+	# re-adds the untouched, unmounted ESP, and mdev could handle the two
+	# events in the wrong order and leave it without a device node (0.9:
+	# "updates need a reflash" until the next reboot).
+	local dn
+	dn=$(cat /sys/class/block/"${dnode##*/}"/partition)
+	partx -u -n "$dn:$dn" "$disk" >/dev/null 2>&1
+	partx -a -n "$((dn + 1)):" "$disk" >/dev/null 2>&1
+	mdev -s
 	ebegin "Growing the data partition ($dnode)"
 	resize2fs "$dnode" >/dev/null 2>&1
 	eend $?

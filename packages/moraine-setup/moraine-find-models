@@ -1,0 +1,156 @@
+#!/bin/sh
+# moraine-find-models: look for models on every mounted drive, however deep
+# they are buried: llama.cpp GGUFs, LM Studio and Hugging Face cache
+# folders, Ollama's blobs, PreonStar's BCQ folders.
+#
+# usage: moraine-find-models scan      search now (one at a time; ~seconds on
+#                                      an SSD, longer on a full hard disk)
+#        moraine-find-models list      what the last search found
+#        moraine-find-models state     running=yes|no, count, updated
+#
+# The index is /run/moraine/models.idx, one model per line, tab separated:
+#   path  size_mib  real_path  source (gguf, bcq, hf, lmstudio, ollama)
+# "path" is what profiles use. The engines' argument lists can't carry
+# spaces or quotes, and Ollama's files have no .gguf name, so such models
+# get a link under /models/.found/ and that link is the path.
+# /models itself is not searched here (moraine-setup lists it live).
+#
+# This tool only ever reads the drives, and it deletes nothing: a link
+# whose model is gone is simply not listed any more.
+
+MODELS=/srv/models
+FOUND=$MODELS/.found
+RUN=/run/moraine
+IDX=$RUN/models.idx
+PIDF=$RUN/models.scan
+MIN=$((32 * 1048576))         # smaller GGUFs are vocabularies and test files
+
+roots() {
+	awk '$2 ~ "^/(media|mnt)/" && $1 ~ "^/dev/" { print $2 }' /proc/mounts | while read -r m; do printf '%b\n' "$m"; done
+	[ -d /home ] && echo /home
+	[ -d /root ] && echo /root
+}
+
+is_gguf() { [ "$(head -c 4 "$1" 2>/dev/null)" = GGUF ]; }
+safe() { case $1 in *[!A-Za-z0-9._/+-]*) return 1 ;; esac; return 0; }
+clean() { printf %s "$1" | tr -c 'A-Za-z0-9._+-' '_' | sed 's/^[.-]*//'; }
+
+size_mib() {   # file (all shards) or folder
+	local t=0 f
+	if [ -d "$1" ]; then
+		find -L "$1" -type f -exec stat -L -c %s {} + 2>/dev/null | awk '{ t += $1 } END { printf "%d", t / 1048576 }'; return
+	fi
+	case $1 in
+	*-00001-of-*) for f in "${1%-00001-of-*}"-*-of-*; do t=$((t + $(stat -L -c %s "$f" 2>/dev/null || echo 0))); done ;;
+	*) t=$(stat -L -c %s "$1" 2>/dev/null || echo 0) ;;
+	esac
+	echo $((t / 1048576))
+}
+
+link() { [ "$(readlink "$2")" = "$1" ] || ln -sfn "$1" "$2"; }
+
+# A folder of links with safe names for everything GGUF next to FILE (its
+# shards, projectors and draft heads are found by looking beside the model)
+linked() {   # file -> path of its link
+	local dir d f
+	dir=$(dirname "$1")
+	d=$FOUND/$(printf %s "$dir" | cksum | cut -d' ' -f1)
+	mkdir -p "$d" || return 1
+	for f in "$dir"/*.gguf "$dir"/*.GGUF; do
+		[ -f "$f" ] && link "$f" "$d/$(clean "$(basename "$f")")"
+	done
+	echo "$d/$(clean "$(basename "$1")")"
+}
+
+emit() {   # path real source
+	printf '%s\t%s\t%s\t%s\n' "$1" "$(size_mib "$1")" "$2" "$3"
+}
+
+# Ollama: manifests/registry.ollama.ai/library/NAME/TAG names the blobs
+layer() { jq -r --arg t "application/vnd.ollama.image.$2" '.layers[] | select(.mediaType == $t) | .digest' "$1" 2>/dev/null | head -n1; }
+ollama() {   # manifest
+	local base name dig blob d proj
+	base=${1%%/manifests/*}
+	name=$(clean "$(basename "$(dirname "$1")")-$(basename "$1")")
+	dig=$(layer "$1" model)
+	blob=$base/blobs/$(printf %s "$dig" | tr : -)
+	[ -n "$dig" ] && [ -f "$blob" ] && is_gguf "$blob" || return 0
+	d=$FOUND/ollama-$(printf %s "$1" | cksum | cut -d' ' -f1)
+	mkdir -p "$d" || return 0
+	link "$blob" "$d/$name.gguf"
+	proj=$(layer "$1" projector)
+	if [ -n "$proj" ]; then
+		proj=$base/blobs/$(printf %s "$proj" | tr : -)
+		[ -f "$proj" ] && link "$proj" "$d/$name-mmproj.gguf"
+	fi
+	emit "$d/$name.gguf" "$blob" ollama
+}
+
+# Not models themselves: projectors, draft heads, later shards, n-gram
+# tables inside BCQ folders, unfinished downloads
+NOT_MODEL='mmproj|/(old_)?mtp-[^/]*$|/(dflash|dspark)-[^/]*$|dflash2[^/]*$|dspark[^/]*$|-0000[2-9]-of-|-000[1-9][0-9]-of-|/ple/|\.download/|imatrix'
+
+found_file() {   # one path from find
+	local f=$1 d p real src
+	case $f in
+	*/manifests/registry.ollama.ai/*) ollama "$f"; return ;;
+	*.download/*) return ;;
+	*/bcq.json)
+		f=${f%/bcq.json}
+		[ -f "$f/config.json" ] || return
+		p=$f
+		if ! safe "$f"; then
+			d=$FOUND/bcq-$(printf %s "$f" | cksum | cut -d' ' -f1)
+			mkdir -p "$d" || return
+			p=$d/$(clean "$(basename "$f")")
+			link "$f" "$p"
+		fi
+		emit "$p" "$f" bcq
+		return ;;
+	esac
+	[ -f "$f" ] || return
+	printf '%s\n' "$f" | grep -qiE "$NOT_MODEL" && return
+	real=$(readlink -f "$f")
+	[ "$(stat -c %s "$real" 2>/dev/null || echo 0)" -ge $MIN ] || return
+	is_gguf "$real" || return
+	src=gguf
+	case $f in
+	*/models--*/snapshots/*) src=hf ;;
+	*/.lmstudio/*|*/lm-studio/*|*"/LM Studio/"*) src=lmstudio ;;
+	esac
+	p=$f
+	safe "$f" || p=$(linked "$f") || return
+	emit "$p" "$real" $src
+}
+
+scan_root() {   # folder
+	find "$1" -xdev \( -name '$RECYCLE.BIN' -o -name 'System Volume Information' -o -name lost+found \
+			-o -name '.Trash-*' -o -name .found -o -path "$1/Windows" -o -path "$1/proc" -o -path "$1/sys" \
+			-o -path "$1/usr" \) -prune -o \
+		\( -type f -o -type l \) \( -iname '*.gguf' -o -name bcq.json -o -path '*/manifests/registry.ollama.ai/*' \) -print 2>/dev/null |
+	while IFS= read -r f; do found_file "$f" </dev/null; done
+}
+
+running() { [ -s "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
+
+case ${1:-list} in
+scan)
+	mkdir -p "$RUN"
+	if running; then
+		while running; do sleep 1; done
+		exit 0
+	fi
+	echo $$ > "$PIDF"
+	trap ': > "$PIDF"' EXIT
+	trap 'exit 1' INT TERM
+	command -v ionice >/dev/null && ionice -c 3 -p $$ 2>/dev/null
+	roots | awk '!s[$0]++' | while IFS= read -r r; do scan_root "$r"; done |
+		awk -F'\t' '!s[$3]++' > "$IDX.new"
+	mv -f "$IDX.new" "$IDX" ;;
+list) cat "$IDX" 2>/dev/null ;;
+state)
+	printf 'running=%s\ncount=%s\nupdated=%s\n' "$(running && echo yes || echo no)" \
+		"$( [ -f "$IDX" ] && wc -l < "$IDX" || echo 0)" "$(stat -c %Y "$IDX" 2>/dev/null)" ;;
+*) echo "usage: moraine-find-models scan|list|state" >&2; exit 64 ;;
+esac
+exit 0

@@ -31,7 +31,7 @@ depend() {
 	# "use" instead of "need" so a slow/missing network can't block it.
 	use net
 	need localmount
-	after networking cyan-skillfish-governor-smu moraine-growroot moraine-espimport ntpd dropbear
+	after networking cyan-skillfish-governor-smu moraine-growroot moraine-espimport moraine-data moraine-automount ntpd dropbear
 }
 
 # Record why a start failed: console, the log, and a file moraine-status shows.
@@ -60,6 +60,8 @@ wait_model() {
 			mkdir -p "$mp"
 			mount "$mp" 2>/dev/null
 		fi
+		# a drive the kernel found late: moraine-drives mounts it by label
+		[ $((i % 3)) -eq 0 ] && [ -x /usr/sbin/moraine-drives ] && /usr/sbin/moraine-drives mount >/dev/null 2>&1
 		[ -r "$LLAMA_MODEL" ] && break
 		[ $i -eq 0 ] && einfo "Waiting up to ${t}s for $LLAMA_MODEL${mp:+ (drive $mp)}"
 		i=$((i + 1))

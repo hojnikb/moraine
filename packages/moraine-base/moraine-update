@@ -15,7 +15,7 @@
 # "moraine-update rollback" from the new system).
 #
 # usage: moraine-update status | check | install [VERSION] | job ... |
-#        rollback | boot-done | log
+#        rollback | boot-done | adopt DIR | log
 #   install runs in the background (state: /run/moraine/update.state),
 #   "job" is that background part.
 #
@@ -127,7 +127,8 @@ setstate() {   # status message [progress]
 	mkdir -p "$RUN"
 	printf 'status=%s\nmessage=%s\nprogress=%s\nversion=%s\ntime=%s\n' \
 		"$1" "$2" "${3:-}" "${UPD_VERSION:-}" "$(date +%s)" > "$STATE.new" && mv -f "$STATE.new" "$STATE"
-	log "$1: $2"
+	[ "$1:$2" = "${LAST_STATE:-}" ] || log "$1: $2"      # not every progress step
+	LAST_STATE=$1:$2
 }
 
 # --------------------------------------------------------------- commands
@@ -140,6 +141,8 @@ cmd_status() {
 			[ -f "$ESPMNT/$TRIAL" ] && trial=$(tr '\n' ' ' < "$ESPMNT/$TRIAL")
 			[ -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi" ] && [ -n "${OTHERDEV:-}" ] &&
 				printf 'other_version=%s\n' "$(kv "$ESPMNT/$UKIDIR/slot-$OTHER.version" version)"
+			# how the last update went (written by boot-done)
+			[ -f "$ESPMNT/moraine/update-last" ] && sed 's/^/last_/' "$ESPMNT/moraine/update-last"
 			esp_umount
 		fi
 		printf 'trial=%s\n' "$trial"
@@ -231,8 +234,26 @@ cmd_job() {
 	# 2. write the inactive slot
 	setstate writing "writing system slot $(echo "$OTHER" | tr a-z A-Z) ($OTHERDEV)" 0
 	grep -qs "^$OTHERDEV " /proc/mounts && job_fail "$OTHERDEV is mounted"
-	xzcat "$file" | dd of="$OTHERDEV" bs=4M conv=fsync 2>"$RUN/update.dd" ||
-		job_fail "writing $OTHERDEV failed: $(tail -n1 "$RUN/update.dd")"
+	# what was in that slot is gone from here on: no going back to it if
+	# the update stops half way
+	if esp_mount 2>/dev/null; then
+		rm -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi" "$ESPMNT/$UKIDIR/slot-$OTHER.version"
+		esp_umount
+	fi
+	# (progress: sectors written to the partition; the image fills the slot)
+	local stat=/sys/class/block/${OTHERDEV##*/}/stat w0 total p
+	w0=$(awk '{ print $7 }' "$stat"); total=$(cat "${stat%stat}size")
+	rm -f "$RUN/update.ok"
+	( xzcat "$file" | dd of="$OTHERDEV" bs=4M conv=fsync 2>"$RUN/update.dd" && : > "$RUN/update.ok" ) &
+	p=$!
+	while kill -0 $p 2>/dev/null; do
+		sleep 2
+		have=$(( ($(awk '{ print $7 }' "$stat") - w0) * 100 / total ))
+		[ $have -gt 99 ] && have=99
+		setstate writing "writing system slot $(echo "$OTHER" | tr a-z A-Z)" $have
+	done
+	wait $p
+	[ -e "$RUN/update.ok" ] || job_fail "writing $OTHERDEV failed: $(tail -n1 "$RUN/update.dd")"
 	e2fsck -fy "$OTHERDEV" >/dev/null 2>&1; [ $? -le 1 ] || job_fail "the written system does not check out (e2fsck)"
 	resize2fs "$OTHERDEV" >/dev/null 2>&1   # fill the slot if the image is smaller
 
@@ -297,6 +318,64 @@ arm_trial() {   # slot version   (ESP mounted)
 	log "trial boot of slot $1 armed ($mode)"
 }
 
+# User accounts (uid 1000 and up) from one /etc to another: passwd, shadow,
+# their groups and their memberships. Accounts that exist stay as they are.
+merge_accounts() {   # from-etc to-etc
+	local u
+	awk -F: '$3 >= 1000 && $3 < 65000 { print $1 }' "$1/passwd" | while read -r u; do
+		case $u in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+		grep -q "^$u:" "$2/passwd" && continue
+		grep "^$u:" "$1/passwd" >> "$2/passwd"
+		grep "^$u:" "$1/shadow" >> "$2/shadow"
+		awk -F: -v u="$u" '{ n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] == u) print $1 }' "$1/group" | while read -r g; do
+			grep -q "^$g:" "$2/group" || continue
+			awk -F: -v OFS=: -v g="$g" -v u="$u" '$1 == g { $4 = ($4 == "" ? u : $4 "," u) } { print }' "$2/group" > "$RUN/group.new" &&
+				cat "$RUN/group.new" > "$2/group"
+		done
+	done
+	awk -F: '$3 >= 1000 && $3 < 65000 { print $1 }' "$1/group" | while read -r u; do
+		grep -q "^$u:" "$2/group" || grep "^$u:" "$1/group" >> "$2/group"
+	done
+	return 0
+}
+# fstab lines the user added (network shares, extra disks)
+merge_fstab() {   # from to
+	awk '$1 !~ /^#/ && NF >= 4 && $2 != "/" && $2 != "/data" && $2 != "/boot/efi" && $2 !~ "^/media/"' "$1" | while read -r l; do
+		grep -qxF "$l" "$2" || printf '%s\n' "$l" >> "$2"
+	done
+}
+# root's own files, unless there is a lot of them (they'd fill the slot)
+merge_root_home() {   # from to
+	[ "$(du -sm "$1" 2>/dev/null | cut -f1)" -lt 256 ] 2>/dev/null || { log "/root is bigger than 256 MiB: not copied"; return 0; }
+	cp -a "$1/." "$2/"
+}
+
+# First start of an updated system whose predecessor didn't have /home on
+# the data partition (0.9): fetch accounts, homes and /root from the other
+# slot, read-only. Called by moraine-data; $1 = the new home folder.
+cmd_adopt() {
+	layout || return 0
+	[ -n "${OTHERDEV:-}" ] || return 0
+	local o=$RUN/old-slot updated=
+	# only after an update: right after flashing, whatever an older
+	# installation left in that slot is none of our business
+	esp_mount 2>/dev/null || return 0
+	[ -f "$ESPMNT/$UKIDIR/slot-$OTHER.efi" ] && updated=1
+	esp_umount
+	[ -n "$updated" ] || return 0
+	mkdir -p "$o"
+	mount -t ext4 -o ro "$OTHERDEV" "$o" 2>/dev/null || return 0
+	if [ -f "$o$IDS" ]; then
+		merge_accounts "$o/etc" /etc
+		merge_fstab "$o/etc/fstab" /etc/fstab
+		cp -a "$o/home/." "$1/" 2>/dev/null
+		merge_root_home "$o/root" /root
+		log "took over accounts and home folders from slot $(echo "$OTHER" | tr a-z A-Z)"
+	fi
+	umount "$o"
+	return 0
+}
+
 # Settings from the running system into the new one ($1)
 carry_over() {
 	local n=$1 f
@@ -315,8 +394,11 @@ carry_over() {
 		cp -a "$f" "$n$f" || return 1
 	done
 	[ -d /etc/dropbear ] && { mkdir -p "$n/etc/dropbear"; cp -a /etc/dropbear/. "$n/etc/dropbear/"; }
+	merge_root_home /root "$n/root"
 	[ -d /root/.ssh ] && { mkdir -p "$n/root/.ssh"; cp -a /root/.ssh/. "$n/root/.ssh/"; }
-	# passwords: the root line (other accounts come with the new system)
+	merge_accounts /etc "$n/etc"
+	merge_fstab /etc/fstab "$n/etc/fstab"
+	# passwords: the root line
 	f=$(grep '^root:' /etc/shadow)
 	[ -n "$f" ] && sed -i "s|^root:.*|$f|" "$n/etc/shadow"
 	# services the user switched on or off (llama-server at boot)
@@ -388,6 +470,7 @@ case ${1:-status} in
 	job)       cmd_job ;;
 	rollback)  cmd_rollback ;;
 	boot-done) cmd_boot_done ;;
+	adopt)     cmd_adopt "$2" ;;
 	log)       tail -n "${2:-40}" "$LOG" 2>/dev/null ;;
 	*) echo "usage: moraine-update status|check|install [--force]|rollback|log" >&2; exit 64 ;;
 esac

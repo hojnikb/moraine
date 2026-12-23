@@ -1,0 +1,213 @@
+#!/bin/sh
+# moraine-drives: mounts the other disks in the box.
+#
+# Every partition with a filesystem Linux can read, on any disk except the
+# one Moraine runs from, is mounted at /media/NAME (its label, or the
+# device name). At boot (moraine-automount service), when a drive is
+# plugged in (mdev) and when the setup tool or admin page looks for models.
+#
+# Read-only by default: plenty of these disks belong to another system. A
+# drive becomes writable with "moraine-drives rw UUID" (downloads can then
+# go there), and "off" leaves it alone.
+#
+# usage: moraine-drives mount           mount everything that is not mounted
+#        moraine-drives list            one line per drive (tab separated):
+#           dev uuid label type bus size_mib free_mib mode mountpoint note
+#           mode: ro, rw, off (not mounted by choice) or fail
+#        moraine-drives rw|ro|off UUID  change a drive, now and at boot
+#        moraine-drives auto yes|no     automatic mounting on or off
+#        moraine-drives hotplug         (mdev) mount new drives, drop gone ones
+#
+# Settings: /etc/moraine/drives.conf (kept across system updates)
+#   AUTOMOUNT=yes|no    rw=UUID    off=UUID
+CONF=/etc/moraine/drives.conf
+LOCK=/run/moraine/drives.lock
+FINDER=/usr/libexec/moraine/moraine-find-models
+
+mkdir -p /run/moraine
+conf_has() { grep -qxF "$1=$2" "$CONF" 2>/dev/null; }
+auto() { ! grep -qx 'AUTOMOUNT=no' "$CONF" 2>/dev/null; }
+
+# busybox blkid prints one line per device: DEV: LABEL="x" UUID="y" TYPE="z"
+idval() { printf '%s\n' "$1" | sed -n "s/.* $2=\"\([^\"]*\)\".*/\1/p"; }
+
+own_disk() {   # name of the disk the system runs from
+	local d
+	d=$(awk '$2 == "/" && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	[ -b "$d" ] || d=$(findfs "$(sed -n 's/.*root=\([^ ]*\).*/\1/p' /proc/cmdline)" 2>/dev/null)
+	d=$(basename "$(readlink -f "$d")")
+	[ -e "/sys/class/block/$d/partition" ] && d=$(basename "$(readlink -f "/sys/class/block/$d/..")")
+	echo "$d"
+}
+
+# Candidate block devices: partitions, and whole disks without any
+candidates() {
+	local own c n disk
+	own=$(own_disk)
+	for c in /sys/class/block/sd* /sys/class/block/nvme*n* /sys/class/block/mmcblk* /sys/class/block/vd*; do
+		[ -e "$c/size" ] || continue
+		n=${c##*/}
+		case $n in *boot[0-9]|*rpmb) continue ;; esac
+		if [ -e "$c/partition" ]; then disk=$(basename "$(readlink -f "$c/..")")
+		else
+			disk=$n
+			ls -d "$c/$n"* >/dev/null 2>&1 && continue      # has partitions
+		fi
+		[ "$disk" = "$own" ] && continue
+		[ "$(cat "$c/size")" -gt 2048 ] 2>/dev/null || continue
+		[ -b "/dev/$n" ] && echo "$n $disk"
+	done
+}
+
+# GPT names/types that are not storage: EFI and recovery partitions, and the
+# system slots of another Moraine disk (its data partition is welcome)
+skip_part() {   # name disk
+	[ -e "/sys/class/block/$1/partition" ] || return 1
+	[ "$2" = "$PT_DISK" ] || { PT_DISK=$2; PT=$(sfdisk -J "/dev/$2" 2>/dev/null); }
+	printf %s "$PT" | jq -e --arg d "/dev/$1" '.partitiontable.partitions[] | select(.node == $d) |
+		((.type | ascii_upcase) as $t | ["C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+			"E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC", "EF"] | index($t) != null)
+		or (.name == "moraine-a") or (.name == "moraine-b")' >/dev/null 2>&1
+}
+
+bus_of() {   # disk
+	case $(readlink -f "/sys/class/block/$1") in
+		*/usb[0-9]*) echo USB ;; */nvme/*) echo NVMe ;; */mmc*) echo SD ;; *) echo SATA ;;
+	esac
+}
+
+mount_opts() {   # type mode
+	case $1 in
+	vfat)  echo "$2,noatime,utf8,umask=$( [ "$2" = rw ] && echo 000 || echo 022)" ;;
+	exfat|ntfs3) echo "$2,noatime,umask=$( [ "$2" = rw ] && echo 000 || echo 022)" ;;
+	*) echo "$2,noatime" ;;
+	esac
+}
+
+mountpoint_of() { awk -v d="$1" '$1 == d { print $2; exit }' /proc/mounts | sed 's/\\040/ /g'; }
+
+mount_one() {   # name uuid label type
+	local type=$4 mode=ro mp base
+	conf_has rw "$2" && mode=rw
+	[ "$type" = ntfs ] && type=ntfs3
+	base=$(printf %s "${3:-$1}" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^[.-]*//')
+	: "${base:=$1}"
+	mp=/media/$base
+	# a second drive with the same label
+	grep -qs " $mp " /proc/mounts && mp=/media/$base-$(printf %s "${2:-$1}" | tr -cd 'A-Za-z0-9' | cut -c1-4)
+	grep -qs " $mp " /proc/mounts && return 1
+	mkdir -p "$mp"
+	if mount -t "$type" -o "$(mount_opts "$type" $mode)" "/dev/$1" "$mp" 2>/dev/null; then :
+	elif [ $mode = rw ] && mount -t "$type" -o "$(mount_opts "$type" ro)" "/dev/$1" "$mp" 2>/dev/null; then :
+	else rmdir "$mp" 2>/dev/null; return 1; fi
+	# a drive made writable is storage: a models folder everyone can use
+	if [ $mode = rw ] && grep -qsE " $mp [^ ]+ rw" /proc/mounts && [ ! -e "$mp/models" ]; then
+		mkdir "$mp/models" 2>/dev/null && chmod 0777 "$mp/models" 2>/dev/null
+	fi
+	return 0
+}
+
+# name disk uuid label type, for every drive partition with a filesystem
+scan() {
+	local n disk id type
+	PT_DISK= PT=
+	candidates | while read -r n disk; do
+		id=$(blkid "/dev/$n" 2>/dev/null)
+		type=$(idval "$id" TYPE)
+		case $type in vfat|exfat|ntfs|ext2|ext3|ext4|xfs|btrfs|f2fs) ;; *) continue ;; esac
+		[ "$(idval "$id" LABEL)" = MORAINE ] && continue
+		skip_part "$n" "$disk" && continue
+		printf '%s\t%s\t%s\t%s\t%s\n' "$n" "$disk" "$(idval "$id" UUID)" "$(idval "$id" LABEL)" "$type"
+	done
+}
+
+do_mount() {   # prints how many were newly mounted
+	local n disk uuid label type new=0
+	auto || { echo 0; return; }
+	scan > "/run/moraine/drives.$$"
+	while IFS="$(printf '\t')" read -r line; do
+		n=$(printf %s "$line" | cut -f1); uuid=$(printf %s "$line" | cut -f3)
+		label=$(printf %s "$line" | cut -f4); type=$(printf %s "$line" | cut -f5)
+		grep -qs "^/dev/$n " /proc/mounts && continue
+		conf_has off "$uuid" && continue
+		mount_one "$n" "$uuid" "$label" "$type" && new=$((new + 1))
+	done < "/run/moraine/drives.$$"
+	rm -f "/run/moraine/drives.$$"
+	echo $new
+}
+
+# Unmount what was pulled out
+drop_gone() {
+	awk '$2 ~ "^/media/" && $1 ~ "^/dev/" { print $1, $2 }' /proc/mounts | while read -r dev mp; do
+		[ -b "$dev" ] && [ -e "/sys/class/block/${dev##*/}" ] && continue
+		umount -l "$(printf '%b' "$mp")" 2>/dev/null
+		rmdir "$(printf '%b' "$mp")" 2>/dev/null
+	done
+}
+
+do_list() {
+	local n disk uuid label type mp mode note size free
+	scan | while read -r line; do
+		n=$(printf %s "$line" | cut -f1); disk=$(printf %s "$line" | cut -f2); uuid=$(printf %s "$line" | cut -f3)
+		label=$(printf %s "$line" | cut -f4); type=$(printf %s "$line" | cut -f5)
+		mp=$(mountpoint_of "/dev/$n"); note= free=
+		size=$(( $(cat "/sys/class/block/$n/size") / 2048 ))
+		if [ -n "$mp" ]; then
+			free=$(df -Pm "$mp" 2>/dev/null | awk 'NR == 2 { print $4 }')
+			if awk -v d="/dev/$n" '$1 == d && $4 ~ /(^|,)rw(,|$)/ { f = 1 } END { exit !f }' /proc/mounts; then mode=rw
+			else
+				mode=ro
+				conf_has rw "$uuid" && note="could not be opened for writing (not shut down cleanly in Windows?)"
+			fi
+		elif conf_has off "$uuid" || ! auto; then mode=off
+		else mode=fail note="could not be mounted"; fi
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "/dev/$n" "${uuid:--}" "${label:--}" "$type" "$(bus_of "$disk")" \
+			"$size" "${free:--}" "$mode" "${mp:--}" "${note:--}"
+	done
+}
+
+set_mode() {   # rw|ro|off uuid
+	local n mp
+	case $2 in ''|-|*[!A-Za-z0-9-]*) echo "moraine-drives: bad UUID" >&2; return 64 ;; esac
+	n=$(scan | awk -F'\t' -v u="$2" '$3 == u { print $1; exit }')
+	[ -n "$n" ] || { echo "no such drive (unplugged?)" >&2; return 1; }
+	mp=$(mountpoint_of "/dev/$n")
+	if [ -n "$mp" ] && ! umount "$mp" 2>/dev/null; then
+		# in use (a model runs from it): switch in place, or not at all
+		case $1 in
+		off) echo "the drive is in use (is a model running from it?)" >&2; return 1 ;;
+		*) mount -o "remount,$1" "$mp" 2>/dev/null || { echo "the drive is in use; stop the LLM server first" >&2; return 1; } ;;
+		esac
+	fi
+	touch "$CONF"
+	grep -vxF -e "rw=$2" -e "off=$2" "$CONF" > "$CONF.new"
+	[ "$1" = ro ] || echo "$1=$2" >> "$CONF.new"
+	mv -f "$CONF.new" "$CONF"
+	[ "$1" = off ] && { rmdir "$mp" 2>/dev/null; return 0; }
+	[ -n "$(mountpoint_of "/dev/$n")" ] || do_mount >/dev/null
+	[ "$1" = rw ] && ! grep -qsE "^/dev/$n [^ ]+ [^ ]+ rw" /proc/mounts &&
+		{ echo "mounted read-only: the filesystem refused writing (Windows fast startup or not cleanly unmounted?)" >&2; return 1; }
+	return 0
+}
+
+rescan_models() { [ -x "$FINDER" ] && setsid "$FINDER" scan </dev/null >/dev/null 2>&1 & }
+
+case $1 in
+list) do_list; exit 0 ;;
+esac
+exec 9> "$LOCK"; flock 9
+case $1 in
+mount)   do_mount ;;
+rw|ro|off) set_mode "$1" "$2"; rc=$?; exec 9>&-; rescan_models; exit $rc ;;
+auto)
+	touch "$CONF"; grep -v '^AUTOMOUNT=' "$CONF" > "$CONF.new"
+	[ "$2" = no ] && echo 'AUTOMOUNT=no' >> "$CONF.new"
+	mv -f "$CONF.new" "$CONF"
+	[ "$2" = no ] || do_mount >/dev/null ;;
+hotplug)
+	drop_gone
+	do_mount >/dev/null
+	exec 9>&-; rescan_models ;;
+*) echo "usage: moraine-drives mount|list|rw UUID|ro UUID|off UUID|auto yes|no" >&2; exit 64 ;;
+esac
+exit 0

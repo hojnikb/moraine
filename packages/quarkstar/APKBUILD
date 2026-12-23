@@ -6,8 +6,8 @@
 # Pinned to a commit: the project changes daily. Bumping: set _commit,
 # create the source tarball (git archive, prefix q36-$_commit/) or let abuild
 # fetch it, and reset sha512sums.
-_commit=9450a58fef4ec787b16df3d1cf17c3d318f30a93
-_date=20261220
+_commit=994b2925c09beaaa0dc485e777e58ef1cd112e66
+_date=20261222
 
 pkgname=quarkstar
 pkgver=0_git$_date

@@ -16,7 +16,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.9, early and experimental. It boots, it loads models, it answers
+> **Status:** version 0.9.1, early and experimental. It boots, it loads models, it answers
 > questions. Occasionally it answers them *correctly*. Rough edges are
 > included free of charge. [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are very welcome;
 > complaints about the jokes will be read aloud to the board, which has
@@ -30,22 +30,28 @@ use is a megabyte the model gets.** It will bring this up at parties.
   llama.cpp with patches for this board, serves `/v1/chat/completions`,
   `/v1/models` and friends over Vulkan, plus an optional web chat UI for
   when you want to talk to it like a person instead of like a `curl`
-  command. Models that fit run as plain upstream llama.cpp. Mixture-of-experts
-  models that are far too big, like the 95B NemoChonk-Nano or the 125B
-  Flash Next, run in **NVMe mode**: the experts stay on the drive and are
-  called up into a GPU expert cache when a token needs them.
+  command. Mixture-of-experts models several times the size of the board's
+  memory, like the 95B NemoChonk-Nano or the 125B Flash Next, run in **NVMe
+  mode**: the experts stay on the drive and are called up into a GPU expert
+  cache when a token needs them. 28 tokens/s from a 95B model on a mining
+  board is not a typo; it surprised us too.
 - **Updates without reflashing.** Two system slots: an update downloads the
   next release from GitHub into the slot that isn't running, keeps your
-  settings, profiles and models, and boots it once. If it doesn't come up,
+  settings, profiles, models and home folders, and boots it once. If it doesn't come up,
   power-cycle and you're back where you were. One button on the admin page,
   one menu entry in the console.
+- **Every disk in the box joins in.** Other drives are mounted by
+  themselves, at boot and when you plug them in: read-only, until you say
+  otherwise. Moraine then goes looking for models on all of them, however
+  deep they are buried, and knows its way around LM Studio, Ollama and
+  Hugging Face cache folders. Run a model from where it is, or copy it over.
 - **Two more engines for the models that deserve them.**
   [QuarkStar](https://github.com/Ninnix/q36) (`q36-server`) is a small C
   engine for a handful of models, Qwen3.6-35B-A3B, Qwen3.8-27B, the 50 GB
   Qwen3.8 Flash Next (streamed from disk), Qwen4-35B-A3B, Muse Glimmer 1.5
   and Inkling 2 Mini, tuned on this very board. [PreonStar](https://github.com/Trecto34/PreonStar)
   (`p36-server`) is its fork with even more BC-250 tuning, its own
-  board-specific weight format for Qwen4-35B-A3B (~95 tokens/s, ~140 with
+  board-specific weight format for Qwen4-35B-A3B (~105 tokens/s, ~150 with
   speculative decoding, by its project's numbers) and the fastest Inkling 2
   Mini path around (~84 tokens/s against ~47 for llama.cpp). Both bring speculative decoding, SSD
   streaming for models bigger than memory, a disk KV cache for coding
@@ -102,33 +108,28 @@ use is a megabyte the model gets.** It will bring this up at parties.
   PreonStar and starts llama.cpp with the coder profile. Clients pick the
   model, the board does the juggling.
 - **An admin web page** on port 8081, for the days SSH feels like effort:
-  - VRAM and GTT usage in MiB (because "about 14 GB" is not a memory plan),
-    temperature, compute units, free RAM, uptime
-  - profiles: activate, edit, delete, or create new ones with the same
-    options, advice and memory estimate as `moraine-setup`
-  - a **model loading progress bar** with throughput and time left, whether
-    the load was started from the page, from `moraine-setup` or at boot
-  - **system settings**: 24/40 CU mode and per-WGP masking, governor
-    frequency/voltage points and thermal limits, GTT pool, password,
-    benchmark and drive speed test. Everything `moraine-setup` can do, minus
-    the parts that need a terminal (`amdgpu_top`)
-  - **downloads & uploads**: a Hugging Face browser (search GGUF
-    repositories, see every quant with its size), a **download-from-URL**
-    box that takes any file (models, projectors, LoRAs, the ISO you forgot)
-    into the folder you pick (`/models`, its subfolders, writable drives,
-    or a new folder), and an **uploader** that streams files from your
-    browser to disk in 32 MiB slices, so a 20 GB GGUF doesn't need 20 GB of
-    patience from a web server that was written to fit on a floppy. All with
-    progress bars, speed and time left. Downloads run on the box with
-    busybox `wget` (~1-2 MB of RAM, resumable, with a Retry button), split
-    models included, gated models with an optional token that is only ever
-    sent to huggingface.co. GGUF files that llama.cpp can't load are
-    rejected from `/models` instead of cluttering the model picker
-  - **themes**: ten of them (from polite light to green-phosphor terminal
-    and high contrast), plus your own colours, font, text size, corner
-    radius and page width, with a live preview. Saved on the box, so every
-    browser gets the same look
-  - start/stop, start-at-boot, the llama-server log, and a reboot button
+  - **Dashboard**: the server's state, the API address with a copy button, GPU
+    memory, temperature, RAM and disk at a glance, and your profiles. Loading
+    a model shows a progress bar with throughput and time left, wherever the
+    load was started
+  - **Models**: a library of everything found on every drive, recommended
+    files per engine, a Hugging Face search, download from any URL, upload
+    from the browser in 32 MiB slices, vocabulary pruning. Downloads run on
+    the box with busybox `wget` (~1-2 MB of RAM), resume after a failure and
+    fetch split models whole; a token for gated models only ever goes to
+    huggingface.co
+  - **Drives**: what is plugged in, how full it is, and whether Moraine may
+    write to it
+  - **Hardware**: 24/40 CU mode and per-WGP masking, governor points and
+    thermal limits, the GPU memory pool, a benchmark and a drive speed test
+  - **System**: updates with progress, appearance, password, reboot
+  - a profile editor with the same options, advice and memory estimate as
+    `moraine-setup`
+  - **sixteen themes**, from polite (Porcelain, Obsidian) to scenic (Aurora,
+    Alpenglow, Glacier) to 1986 (Night shift). They are drawn entirely by
+    your browser from one 22 KB style sheet, so the board spends nothing on
+    looking good. Fonts, colours, sizes and corners can be tuned with a live
+    preview
 
   It's busybox `httpd` plus shell scripts, idling at a few hundred KB of RAM,
   because the alternative was a Python web framework and we've all seen what
@@ -137,8 +138,9 @@ use is a megabyte the model gets.** It will bring this up at parties.
   a wrong number is worse than no number.
 - **`moraine-setup`: menus instead of config files.** Because nobody's first
   instinct at 11 p.m. is to hand-edit `/etc/conf.d`.
-  - a model picker that finds `.gguf` files in `/models` and on USB drives,
-    with a folder browser
+  - seven entries in the main menu, and the box's state above them
+  - a model picker that knows every model on every drive, with a folder
+    browser
   - **model downloads from the console**: search Hugging Face, pick a quant
     from a list with sizes, or paste any URL. Progress bar with speed and
     time left; press `B` to wander off while it keeps downloading in the
@@ -162,9 +164,9 @@ use is a megabyte the model gets.** It will bring this up at parties.
   at boot and in the setup tool. If it says three minutes, it's because your
   USB stick is slow, not because the bar is emotionally unavailable. At boot,
   press **D** to give up gracefully and stop it trying again.
-- **Designed to survive your ambition.** Tried a 70B model "just to see"? We
-  saw you coming.
-  - A pre-flight check refuses models bigger than GPU memory before they try.
+- **Designed to survive your ambition.** Big plans are welcome here.
+  - Models that stream from the drive get NVMe mode without asking; for the
+    others a pre-flight check does the memory math before anything loads.
   - llama-server volunteers as first victim for the out-of-memory killer, so
     SSH lives to tell the tale.
   - Drop a `skip-llama` file on the boot partition and the next boot starts
@@ -247,6 +249,67 @@ bookshelf. Give it a proper PSU and a fan that means business.
 `http://<box>:8081/` is the admin page (same login). `moraine-status` shows
 memory, GPU state, storage link speed and server health on one screen, for when you want to know what it's doing without asking it
 and getting a 400-word answer.
+
+## What's new in 0.9.1
+
+The "test flight" release: small enough to be brave with, and the first one
+that arrives as an update.
+
+- **This is the first update over the air.** On a 0.9 board: admin page,
+  *System update* (or `moraine-setup`, *System update*), *Check*, *Install*,
+  reboot. The whole trip from 0.9 to 0.9.1 was rehearsed in a virtual
+  machine with UEFI firmware, including a release that refuses to boot and
+  the way back.
+  **If 0.9 says the disk "uses the single-system layout of 0.8", reboot it
+  once and look again.** On the very first boot after flashing, 0.9 could
+  lose sight of its own boot partition; that is fixed here.
+- **The admin page grew up.** A new layout with five clear places (Dashboard,
+  Models, Drives, Hardware, System), values that refresh in place instead of
+  reloading the page under your cursor, tables that behave on a phone, and
+  system updates with a progress bar that end in a page which waits for the
+  reboot and says hello again. The profile editor shows the settings people
+  change and folds away the rest.
+- **Seven new or redrawn themes:** Aurora, Alpenglow, Night shift, Obsidian,
+  Porcelain, Blueprint and Glacier. No images, no web fonts, no extra memory
+  on the board.
+- **`moraine-setup` was tidied.** Sixteen entries in one list became seven
+  with submenus: New profile, Profiles, LLM server, Get models, Drives, GPU
+  and memory, System.
+- **Other drives are mounted automatically**, under `/media/NAME`, at boot
+  and on plugging in: FAT, exFAT, NTFS, ext4, XFS, Btrfs, F2FS. Read-only by
+  default; *Allow writing* makes a drive a download target. Boot partitions
+  and other Moraine disks' system slots are left alone, their models aren't.
+  `moraine-drives` does it from a shell.
+- **Models are found wherever they are.** Every mounted drive and home folder
+  is searched in the background: plain GGUFs, split ones, PreonStar's BCQ
+  folders, and what LM Studio, Ollama and the Hugging Face cache left behind.
+  Folder names with spaces are fine. The search only reads. Models can be
+  used in place or copied to `/models` in the background.
+- **`/home` moved to the data partition**, next to `/models`, where there is
+  room. User accounts, home folders and small `/root` folders now survive
+  system updates; what 0.9 had is taken over on the first start.
+- **NemoChonk-Nano got about twice as fast.** llama.cpp-bc250 rev 41.5
+  (llama.cpp b13586): with Omko's IQ3_XXS file, now first on the download
+  list, the fork measured 28 tokens/s `balanced` and 18-21 `quality` on one
+  board, with a second copy on a USB drive. Long prompts go in at ~196
+  tokens/s, the context cap went up to 64K, and warm start now happens while
+  nobody is asking, instead of holding up the start. New preset:
+  `quality-fast`.
+- **Fixed: BCQ downloads came out incomplete.** PreonStar's model
+  repositories moved their weights into subfolders and Moraine fetched only
+  the top level. It now takes the whole tree, minus a second 21 GB n-gram
+  table nobody needs. If you downloaded a BCQ model with 0.9 and it won't
+  load, delete the folder and fetch it again. Inkling 2 Mini as BCQ and the
+  Swift finetune of Qwen4 joined the list.
+- **Fresh upstream bits.** `linux-lts` 7.3.11, Mesa 26.3.3, QuarkStar
+  `994b292` (tokenizer and KV-reuse fixes), PreonStar `174d477` (faster BCQ
+  decoding and MTP, strict JSON schemas, memory guard), llama-swap v286 and
+  current Alpine 3.25 packages.
+- **New jokes.** The ones about models that were too big have been retired.
+  They run here now, and the jokes were getting awkward.
+
+Upgrading: from 0.9, install it as an update. From 0.8 or older, reflash
+(copy `/etc/moraine` and your models off first).
 
 ## What's new in 0.9
 
@@ -684,12 +747,12 @@ take.
 | Component | Version / source |
 |---|---|
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
-| Kernel | Alpine `linux-lts` 7.3.10 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
-| GPU driver | Mesa 26.3.2 (mainline), RADV only, built without LLVM |
-| Inference | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 38.1 (llama.cpp b13539 + BC-250 patches: NVMe mode, fused Inkling ops), Vulkan backend, statically linked `llama-server` / `llama-bench` |
-| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `9450a58`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini |
-| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `c98deb8`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B (GGUF and BCQ) and Inkling 2 Mini |
-| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v285 (upstream release binary), for swap mode |
+| Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
+| GPU driver | Mesa 26.3.3 (mainline), RADV only, built without LLVM |
+| Inference | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 41.5 (llama.cpp b13586 + BC-250 patches: NVMe mode, fused Inkling ops), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `994b292`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini |
+| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `174d477`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini (GGUF and BCQ) |
+| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v286 (upstream release binary), for swap mode |
 | Updates | `moraine-update`: A/B system slots, releases from this repository |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch (commit `34cea69`), fixed at the stock 1500 MHz |
@@ -702,23 +765,23 @@ does anywhere else. Alpine edge/testing is enabled as a *tagged* repo
 (`apk add foo@testing`): the shiny packages are within reach, but they only
 come in when you invite them by name, like vampires.
 
-## When the model doesn't fit
+## When a model misbehaves
 
-It happens to the best of us. Your options, sorted from "calm" to "it's
+A wrong setting, a half-copied file, an experiment. Your options, sorted from "calm" to "it's
 3 a.m. and the fans sound like a jet":
 
 - **At boot:** press **D** on the console progress bar. It cancels the load
   and stops it trying again at every boot like an optimistic toddler.
-- **In `moraine-setup`:** "LLM server: RUNNING – stop it and unload the
-  model" once it's up, or set "Start LLM server at boot" to no.
+- **In `moraine-setup`:** *LLM server*, *Stop it and unload the model*, or
+  turn *Start at boot* off. The admin page's dashboard has the same buttons.
 - **Over SSH:** `moraine-llama-cancel`. It works even while the service is
   halfway through starting, when a polite `rc-service stop` would just stand
   there saying "it's starting, please wait". Add `--disable` to stop it
   starting at boot.
 - **From another computer, when the box is having a moment:** put an empty
   file named `skip-llama` in the boot partition's `moraine/` folder. The next
-  boot skips the server once, and you can go pick a smaller model with your
-  dignity mostly intact.
+  boot skips the server once, and you can fix the profile with your dignity
+  mostly intact.
 
 ## Updates
 
@@ -729,10 +792,12 @@ boards can install carries three files: `moraine.img.xz` (new installs),
 `SHA256SUMS` covering both. `./build.sh release` makes all three.
 
 The disk, from the front: the boot partition (`MORAINE`, FAT), system slot
-`moraine-a`, the data partition `moraine-data` (`/data`: models, engine
-state, downloads) and, at the end, system slot `moraine-b`, made on the
+`moraine-a`, the data partition `moraine-data` (`/data`: models, `/home`,
+engine state, downloads) and, at the end, system slot `moraine-b`, made on the
 first boot if the disk has room for it. The running system is never
-written by an update; the slots take turns.
+written by an update; the slots take turns. If a new system hangs on its
+trial start, a power cycle brings the previous one back; if its kernel
+crashes, the board does that by itself after 30 seconds.
 
 Signed releases: set `RELEASE_SIGNING_KEY` (an RSA or EC private key in PEM,
 best in `config.local`, never in the repository) and build. The image then
@@ -740,6 +805,12 @@ carries the public key and installs only updates whose `SHA256SUMS` comes
 with a valid `SHA256SUMS.sig`, which `./build.sh release` writes. Keep the
 key safe: boards built with it will refuse releases signed by anything
 else.
+
+What an update carries over: `/etc/moraine` (profiles, themes, drive
+settings), the server, network, SSH, CU, governor and memory settings,
+passwords, user accounts, your own `/etc/fstab` lines, and `/root` if it is
+smaller than 256 MiB. Packages you added with `apk` are not: install them
+again, or put them in `EXTRA_PACKAGES` and build your own image.
 
 From the command line: `moraine-update check`, `moraine-update install`
 (runs in the background; `moraine-update status` shows the progress),
@@ -774,10 +845,11 @@ overlay/                        static files copied into the rootfs
 packages/
   moraine-base/                 GTT sizing, first-boot disk layout, boot-partition import,
                                 llama-server service, load progress, UKI tooling, status,
-                                moraine-update (A/B system updates)
-  moraine-setup/                menu-driven setup tool, downloader, GGUF metadata
-                                reader, vocabulary pruner
-  moraine-admin/                web admin page (busybox httpd CGI)
+                                moraine-update (A/B system updates), moraine-drives
+                                (other disks)
+  moraine-setup/                menu-driven setup tool, downloader, model search,
+                                GGUF metadata reader, vocabulary pruner
+  moraine-admin/                web admin page (busybox httpd CGI, ui.css with the themes)
   bc250-amdgpu-40cu/            patched amdgpu.ko, pinned to the linux-lts version
   quarkstar/, preonstar/        the two small engines
   llama-cpp-vulkan/             llama.cpp-bc250 (upstream llama.cpp + the fork's patches)
@@ -822,15 +894,18 @@ bump, like a very specific parrot.
   takes one, and swap mode adds them for both). Their compute-buffer
   estimates in Moraine are rough figures; the "context buffers" line in the
   log is the real one.
-- **Updates are new.** The A/B updater has run in the build sandbox, not on
-  a board. Whether a given BC-250 firmware honours UEFI `BootNext` is
+- **Updates are new.** The A/B updater has been rehearsed in a virtual
+  machine with UEFI firmware, not on a board. Whether a given BC-250 firmware honours UEFI `BootNext` is
   exactly the kind of thing only a board can say; Moraine falls back to
   replacing the default boot file and keeping the old one, which needs a
   hand at the firmware's boot menu if the new system doesn't start.
 - **NVMe mode wants the NVMe drive.** NemoChonk-Nano and Flash Next read
-  experts for every token. From the M.2 slot that is ~11-16 tokens/s; from
-  a USB stick it is a lot less. A second copy on a USB drive helps (put it
+  experts for every token. Give them the M.2 slot; from a USB stick alone
+  they are a lot slower. A second copy on a USB drive helps (put it
   in a `models` folder there; it is read alongside the main one).
+- **Other people's disks stay read-only** until you allow writing. Mounting
+  an ext4 or NTFS disk that wasn't shut down cleanly can still replay its
+  journal; *Unmount* on the Drives page leaves a disk alone for good.
 - **Swap mode switches by loading.** Asking for another profile unloads
   the running one and loads the new one: seconds for a small model on
   NVMe, minutes for a big one from USB. Clients with short timeouts may

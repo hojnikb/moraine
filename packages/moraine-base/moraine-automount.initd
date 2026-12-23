@@ -1,0 +1,25 @@
+#!/sbin/openrc-run
+# Mounts the other disks in the box under /media (moraine-drives) and looks
+# for models on them in the background (moraine-find-models). Drives
+# plugged in later are picked up by mdev (/lib/mdev/moraine-storage).
+
+description="Mount additional disks and look for models on them"
+
+depend() {
+	need localmount
+	after moraine-data moraine-diskid mdev hwdrivers
+	before llama-server moraine-admin
+}
+
+start() {
+	local n
+	ebegin "Mounting additional disks"
+	n=$(/usr/sbin/moraine-drives mount 2>/dev/null)
+	eend 0
+	[ "${n:-0}" -gt 0 ] && einfo "$n drive(s) mounted under /media"
+	[ -x /usr/libexec/moraine/moraine-find-models ] &&
+		setsid /usr/libexec/moraine/moraine-find-models scan </dev/null >/dev/null 2>&1 &
+	return 0
+}
+
+stop() { return 0; }

@@ -1,7 +1,7 @@
 # Moraine admin web page: status, profiles, start/stop, mode, reboot.
 # busybox httpd + shell CGI; idles at a few hundred KB of RAM.
 pkgname=moraine-admin
-pkgver=1.9
+pkgver=2.0
 pkgrel=0
 pkgdesc="Moraine admin web page (busybox httpd + CGI)"
 url="https://github.com/hojnikb/moraine"
@@ -14,6 +14,8 @@ source="
 	moraine-admin.confd
 	moraine-admin-passwd
 	index.html
+	ui.css
+	ui.js
 	admin.cgi
 	"
 
@@ -26,6 +28,8 @@ package() {
 	install -Dm644 "$srcdir"/moraine-admin.confd "$pkgdir"/etc/conf.d/moraine-admin
 	install -Dm755 "$srcdir"/moraine-admin-passwd "$pkgdir"/usr/sbin/moraine-admin-passwd
 	install -Dm644 "$srcdir"/index.html "$pkgdir"/usr/share/moraine/www/index.html
+	install -Dm644 "$srcdir"/ui.css "$pkgdir"/usr/share/moraine/www/ui.css
+	install -Dm644 "$srcdir"/ui.js "$pkgdir"/usr/share/moraine/www/ui.js
 	install -Dm755 "$srcdir"/admin.cgi "$pkgdir"/usr/share/moraine/www/cgi-bin/admin
 }
 

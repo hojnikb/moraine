@@ -1,6 +1,6 @@
 # Menu-driven setup for the Moraine.
 pkgname=moraine-setup
-pkgver=2.2
+pkgver=2.3
 pkgrel=0
 pkgdesc="Moraine setup tool (CU mode / WGP masks, governor, LLM server wizard and swap mode, vocabulary pruning)"
 url="https://github.com/hojnikb/moraine"
@@ -16,6 +16,7 @@ source="
 	gguf-info.c
 	prune-vocab.c
 	moraine-download
+	moraine-find-models
 	"
 
 build() {
@@ -28,6 +29,7 @@ package() {
 	install -Dm755 moraine-prune-vocab "$pkgdir"/usr/bin/moraine-prune-vocab
 	install -Dm755 "$srcdir"/moraine-setup "$pkgdir"/usr/sbin/moraine-setup
 	install -Dm755 "$srcdir"/moraine-download "$pkgdir"/usr/libexec/moraine/moraine-download
+	install -Dm755 "$srcdir"/moraine-find-models "$pkgdir"/usr/libexec/moraine/moraine-find-models
 	install -Dm644 "$srcdir"/moraine-setup.profile "$pkgdir"/etc/profile.d/moraine-setup.sh
 }
 

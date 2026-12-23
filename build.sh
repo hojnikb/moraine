@@ -85,7 +85,7 @@ stage_builder() {
 		"$ALPINE_MIRROR" "$ALPINE_BRANCH" "$ALPINE_MIRROR" "$ALPINE_BRANCH" \
 		> "$B/etc/apk/repositories"
 	builder_mounts
-	bchroot "apk update -q && apk add -q alpine-sdk e2fsprogs dosfstools mtools sfdisk"
+	bchroot "apk update -q && apk upgrade -q && apk add -q alpine-sdk e2fsprogs dosfstools mtools sfdisk"
 	# abuild keeps its key in ~/.abuild (Alpine <= 3.24) or ~/.config/abuild
 	# (3.25 and later).
 	if [ ! -f "$B/root/.abuild/abuild.conf" ] && [ ! -f "$B/root/.config/abuild/abuild.conf" ]; then
@@ -126,6 +126,8 @@ stage_packages() {
 			cp "$B/build/$p/APKBUILD" "$src/APKBUILD"
 		fi
 		bchroot "cd /build/$p && REPODEST=/repo abuild -F -r"
+		# drop older versions: the repository goes into the image
+		bchroot "cd /build/$p && REPODEST=/repo abuild -F cleanoldpkg" >/dev/null
 	done
 	ls -1 "$B/repo/build/$ARCH/"*.apk "$B/repo/build/noarch/"*.apk 2>/dev/null || :
 }
@@ -179,6 +181,9 @@ write_generated_config() {
 		UUID=$ESP_UUID  /boot/efi  vfat  noauto,umask=0077,utf8  0 2
 	EOF
 	printf 'UPDATE_REPO=%s\n' "${UPDATE_REPO:-hojnikb/moraine}" > "$T/etc/moraine/update.conf"
+	# USB drives plugged in while running: mounted by moraine-drives
+	sed -i 's#^\(sd\[a-z\].*\)\*/lib/mdev/persistent-storage#\1*/lib/mdev/moraine-storage#' "$T/etc/mdev.conf"
+	grep -q '^sd.*moraine-storage' "$T/etc/mdev.conf" || die "/etc/mdev.conf: no sd line to hook"
 	if [ -n "${RELEASE_SIGNING_KEY:-}" ]; then
 		# releases are signed: the image only installs signed updates
 		openssl pkey -in "$RELEASE_SIGNING_KEY" -pubout -out "$T/etc/moraine/update-key.pem" ||
@@ -186,7 +191,9 @@ write_generated_config() {
 	fi
 
 	mkdir -p "$T/etc/kernel"
-	echo "root=UUID=$ROOT_UUID rootfstype=ext4 modules=ext4 rw quiet loglevel=0 nowatchdog $( [ "${MEM_SAVE:-yes}" = yes ] && echo "$MEM_SAVE_ARGS") $CMDLINE_EXTRA" \
+	# panic=30: a crashed kernel restarts by itself (after a failed trial
+	# start of an update that means: back to the previous system)
+	echo "root=UUID=$ROOT_UUID rootfstype=ext4 modules=ext4 rw quiet loglevel=0 nowatchdog panic=30 $( [ "${MEM_SAVE:-yes}" = yes ] && echo "$MEM_SAVE_ARGS") $CMDLINE_EXTRA" \
 		| sed 's/ *$//' > "$T/etc/kernel/cmdline"
 
 	cat > "$T/etc/conf.d/moraine-gtt" <<-EOF
@@ -237,7 +244,7 @@ write_generated_config() {
 		  llama-server.conf   Replaces /etc/conf.d/llama-server. Start from
 		                      llama-server.conf.example (rename it).
 		  skip-llama          Empty file: don't start the LLM server on the
-		                      next boot (safe mode if a model doesn't fit).
+		                      next boot (safe mode after a bad setting).
 		                      Removed after use.
 
 		Default login (console and SSH):  root / moraine
@@ -245,7 +252,7 @@ write_generated_config() {
 		it here with root-password, and add SSH keys with authorized_keys.
 
 		Models go on the Linux partition, default path:
-		  /models   (a USB drive with .gguf files works too: moraine-setup finds them)
+		  /models   (or any other drive: they are mounted and searched for models)
 		e.g.  scp model.gguf root@moraine:/models/
 		Then log in and pick it in moraine-setup; the LLM server stays off
 		until a model is chosen.
@@ -289,7 +296,7 @@ enable_services() {
 	add sysinit  devfs dmesg moraine-gtt mdev hwdrivers
 	add boot     modules sysctl hostname bootmisc syslog root fsck localmount \
 	             seedrng networking moraine-diskid moraine-growroot moraine-data moraine-espimport
-	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-admin moraine-issue moraine-update-boot
+	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-admin moraine-issue moraine-automount moraine-update-boot
 	# llama-server only starts at boot once a model is configured
 	# (moraine-setup enables it when you save a model).
 	[ -n "$LLAMA_MODEL" ] && add default llama-server
@@ -396,7 +403,7 @@ stage_image() {
 		mkfs.ext4 -q -F -L moraine-root -U $ROOT_UUID -O metadata_csum_seed -m 1 -d /target root.img
 
 		# the data partition starts small and fills the disk on the first boot
-		rm -rf /out/data.d && mkdir -p /out/data.d/models /out/data.d/llama /out/data.d/.update
+		rm -rf /out/data.d && mkdir -p /out/data.d/models /out/data.d/llama /out/data.d/home /out/data.d/.update
 		chmod 0777 /out/data.d/models; chown $uid /out/data.d/llama; chmod 0750 /out/data.d/llama
 		truncate -s ${data_mb}M data.img
 		mkfs.ext4 -q -F -L moraine-data -U $DATA_UUID -O metadata_csum_seed -m 0 -d /out/data.d data.img

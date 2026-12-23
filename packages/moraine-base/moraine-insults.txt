@@ -8,9 +8,18 @@ Wrong. The fans are spinning up out of second-hand embarrassment.
 Password rejected. Hallucinating credentials is the model's job, not yours.
 That's not it. Temperature too high? Try again with less randomness.
 Denied. Your password has been added to the training data for "things that don't work".
-Incorrect. At this rate, loading a 70B model from a USB 2.0 stick will finish first.
 Wrong password. Somewhere, a sticky note is laughing at you.
 No. The login prompt is fixed at 1500 MHz and has plenty of time to wait for you.
 Access denied. 24 compute units and none of them can guess what you meant.
 Try again. Caps Lock is a feature, not a lifestyle.
 Wrong. Even busybox is judging you, and busybox is also everything else.
+Wrong. 512 experts were consulted. They are no longer taking your calls.
+That password has a perplexity of 9,000.
+Incorrect. A one-bit quant would have been closer.
+No. Speculative decoding guessed you'd get that wrong.
+Denied. Slot B says hi, and that it wouldn't have let you in either.
+Wrong password. The draft model typed it faster, and also right.
+Nope. That was so far off the distribution it needs its own benchmark.
+Access denied. We could page in the right answer from the SSD, but where's the lesson in that?
+Incorrect. Try the one on the sticky note. The other sticky note.
+Wrong. At least hallucinations are fluent.

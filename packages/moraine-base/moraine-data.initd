@@ -1,19 +1,20 @@
 #!/sbin/openrc-run
 # The data partition (GPT name moraine-data, mounted at /data by fstab)
 # holds what must survive a system update: the models and the engines'
-# state (warm-start lists, disk KV caches). Its folders are bound over the
-# places the tools use, so nothing else needs to know:
+# state (warm-start lists, disk KV caches) and /home. Its folders are bound
+# over the places the tools use, so nothing else needs to know:
 #   /data/models -> /srv/models  (= /models)
 #   /data/llama  -> /var/lib/llama
+#   /data/home   -> /home        (since 0.9.1)
 # Disks with the single-system layout of 0.8 and older have no /data:
 # nothing happens there.
 
-description="Bind the data partition's models and llama state into place"
+description="Bind the data partition's models, homes and llama state into place"
 
 depend() {
 	need localmount
 	after moraine-growroot
-	before llama-server moraine-admin moraine-espimport
+	before llama-server moraine-admin moraine-espimport dropbear
 }
 
 bindto() {   # source target owner mode
@@ -25,13 +26,23 @@ bindto() {   # source target owner mode
 
 start() {
 	grep -qs " /data " /proc/mounts || return 0
+	if [ ! -d /data/home ]; then
+		# First start with /home on the data partition: keep what is in
+		# this system's /home, and what the previous system slot had
+		# (accounts, their homes, /root), if this is an updated 0.9.
+		mkdir -p /data/home.new
+		cp -a /home/. /data/home.new/ 2>/dev/null
+		/usr/sbin/moraine-update adopt /data/home.new
+		mv /data/home.new /data/home
+	fi
 	ebegin "Binding /data into place"
 	bindto /data/models /srv/models root:root 0777 &&
-	bindto /data/llama /var/lib/llama llama:llama 0750
+	bindto /data/llama /var/lib/llama llama:llama 0750 &&
+	bindto /data/home /home root:root 0755
 	eend $?
 }
 
 stop() {
-	umount /var/lib/llama /srv/models 2>/dev/null
+	umount /home /var/lib/llama /srv/models 2>/dev/null
 	return 0
 }

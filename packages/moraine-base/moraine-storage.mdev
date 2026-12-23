@@ -1,0 +1,8 @@
+#!/bin/sh
+# mdev helper for sd* devices: Alpine's own (the /dev/disk links), then
+# moraine-drives for drives that come or go while the system is up.
+[ -x /lib/mdev/persistent-storage ] && /lib/mdev/persistent-storage "$@"
+case ${ACTION:-} in add|remove) ;; *) exit 0 ;; esac
+[ -e /run/openrc/started/moraine-automount ] || exit 0      # still booting
+setsid /usr/sbin/moraine-drives hotplug </dev/null >/dev/null 2>&1 &
+exit 0
