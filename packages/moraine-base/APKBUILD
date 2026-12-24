@@ -2,7 +2,7 @@
 # disk layout (data partition, second system slot), A/B system updates
 # (moraine-update), UKI generation + kernel hook, module blacklist, status tool.
 pkgname=moraine-base
-pkgver=2.1
+pkgver=2.2
 pkgrel=0
 pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
 url="https://github.com/hojnikb/moraine"

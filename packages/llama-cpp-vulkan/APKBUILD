@@ -1,11 +1,9 @@
 # The OpenRC service lives in moraine-base (so it can change without a
 # rebuild); this package ships only the binaries and the default conf.d.
 #
-# llama.cpp-bc250 (https://github.com/hojnikb/llama.cpp-bc250): upstream
-# llama.cpp at the release in its patches/BASE, plus its patches for this
-# board: NVMe mode (MoE models whose experts don't fit stream them from the
-# drive into a GPU expert cache: Qwen3.8 Flash Next, NemoChonk-Nano), the
-# moe presets, fused Inkling-2 ops. Models that fit run as plain upstream.
+# Mainline llama.cpp, unpatched: the default engine. The BC-250 fork (NVMe
+# mode for big mixture-of-experts models) is its own package,
+# llama-cpp-bc250.
 # Vulkan backend only, statically linked into llama-server / llama-bench
 # (no dynamic backend loading, no OpenMP, no BLAS). Tuned for Zen 2.
 #
@@ -15,22 +13,20 @@
 # revisions in ggml/src/ggml-vulkan/cmake/shaderc/sources.json, put
 # together as a Shaderc checkout (GGML_VULKAN_SHADERC_SOURCE_DIR).
 #
-# Bumping: set _rev/_forkcommit to the fork's commit, _tag to its
-# patches/BASE, the Shaderc commits to that release's sources.json, and
-# reset sha512sums.
-_tag=b13586
-_rev=41.5
-_forkcommit=9c819497efaf9bcc0db5b7882d7d9b850adfd798
+# Bumping: set _tag and _commit, the Shaderc commits to that release's
+# sources.json, and reset sha512sums.
+_tag=b13687
+_commit=0e0a8c2e4f414ba22a5ce609c2d89dd62c0e7976
 _shaderc=b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc
 _glslang=e1b562a8bed273a02f30b59b66a5d499793cede5
 _spirvtools=ef96ed763b43b59b33b31b362f09a02b729fa1c9
 _spirvheaders=04fd3caa1e8267e4d95c806cad901181728e1006
 
 pkgname=llama-cpp-vulkan
-pkgver=0.0.13586_p415   # ${_tag#b}, _p + _rev without the dot
+pkgver=0.0.13687   # ${_tag#b}
 pkgrel=0
-pkgdesc="llama.cpp-bc250 server (Vulkan, NVMe expert streaming) for the BC-250 inference appliance"
-url="https://github.com/hojnikb/llama.cpp-bc250"
+pkgdesc="llama.cpp server (Vulkan) for the BC-250 inference appliance"
+url="https://github.com/ggml-org/llama.cpp"
 arch="x86_64"
 license="MIT"
 depends="vulkan-loader"
@@ -46,7 +42,6 @@ makedepends="
 install="$pkgname.pre-install"
 options="!check"
 source="llama.cpp-$_tag.tar.gz::https://github.com/ggml-org/llama.cpp/archive/refs/tags/$_tag.tar.gz
-	llama.cpp-bc250-$_forkcommit.tar.gz::https://github.com/hojnikb/llama.cpp-bc250/archive/$_forkcommit.tar.gz
 	shaderc-$_shaderc.tar.gz::https://codeload.github.com/google/shaderc/tar.gz/$_shaderc
 	glslang-$_glslang.tar.gz::https://codeload.github.com/KhronosGroup/glslang/tar.gz/$_glslang
 	spirv-tools-$_spirvtools.tar.gz::https://codeload.github.com/KhronosGroup/SPIRV-Tools/tar.gz/$_spirvtools
@@ -57,14 +52,6 @@ builddir="$srcdir/llama.cpp-$_tag"
 
 prepare() {
 	default_prepare
-	local base
-	base=$(cut -d' ' -f1 "$srcdir"/llama.cpp-bc250-$_forkcommit/patches/BASE)
-	[ "$base" = "$_tag" ] || die "llama.cpp-bc250 $_rev is based on $base, not $_tag"
-	local p
-	for p in "$srcdir"/llama.cpp-bc250-$_forkcommit/patches/*.patch; do
-		msg "Applying ${p##*/}"
-		patch -p1 -N --no-backup-if-mismatch -i "$p" || die "${p##*/} does not apply"
-	done
 	# A Shaderc checkout as utils/git-sync-deps would leave it
 	local s="$srcdir/shaderc-$_shaderc"
 	mkdir -p "$s"/third_party
@@ -96,7 +83,7 @@ build() {
 		-DLLAMA_BUILD_UI=OFF \
 		-DGGML_CCACHE=OFF \
 		-DLLAMA_BUILD_NUMBER=${_tag#b} \
-		-DLLAMA_BUILD_COMMIT="${_forkcommit%${_forkcommit#???????}}-bc250-rev$_rev" \
+		-DLLAMA_BUILD_COMMIT="${_commit%${_commit#???????}}" \
 		-DLLAMA_OPENSSL=ON
 	cmake --build build --target llama-server llama-bench
 }
@@ -105,15 +92,9 @@ package() {
 	install -Dm755 build/bin/llama-server "$pkgdir"/usr/bin/llama-server
 	install -Dm755 build/bin/llama-bench "$pkgdir"/usr/bin/llama-bench
 	install -Dm644 "$srcdir"/llama-server.confd "$pkgdir"/etc/conf.d/llama-server
-	# NemoChonk: the template with tools and thinking (AtomicChat's GGUF
-	# carries a text-only one); moraine-setup passes it for that model.
-	install -Dm644 models/templates/mistralai-NemoChonk.jinja \
-		"$pkgdir"/usr/share/llama.cpp/nemochonk.jinja
-	local f="$srcdir"/llama.cpp-bc250-$_forkcommit
-	install -Dm644 "$f"/LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE.llama.cpp-bc250
 	install -Dm644 LICENSE "$pkgdir"/usr/share/licenses/$pkgname/LICENSE
-	printf 'llama.cpp-bc250 rev %s (%s)\nllama.cpp %s\n' "$_rev" "$_forkcommit" "$_tag" \
-		> "$pkgdir"/usr/share/llama.cpp/BUILD-INFO
+	mkdir -p "$pkgdir"/usr/share/llama.cpp
+	printf 'llama.cpp %s (%s)\n' "$_tag" "$_commit" > "$pkgdir"/usr/share/llama.cpp/BUILD-INFO
 }
 
 sha512sums=""

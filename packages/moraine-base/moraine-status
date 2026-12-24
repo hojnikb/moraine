@@ -86,6 +86,7 @@ fi
 case ${LLAMA_ENGINE:-llama} in
 	q36) eng="QuarkStar (q36-server)" ;;
 	p36) eng="PreonStar (p36-server)" ;;
+	bc250) eng="llama.cpp-bc250 (llama-server, NVMe mode)" ;;
 	*) eng="llama.cpp (llama-server)" ;;
 esac
 if [ "$LLAMA_MODE" = swap ]; then

@@ -311,8 +311,9 @@ if [ "$kind" = hfrepo ]; then
 	[ -n "$files" ] || { setstate failed "could not list the files of $repo"; exit 1; }
 	rparts=$(printf '%s\n' "$files" | cut -f1 | tr '\n' ' ')
 	parts= ; for f in $rparts; do parts="$parts $name.download/$f"; done
-	[ "$given_total" -gt 0 ] || total=$(printf '%s\n' "$files" | awk -F'\t' '{ t += $2 } END { printf "%d", t }')
+	[ "$given_total" -gt 0 ] || total=$(printf '%s\n' "$files" | awk -F'\t' '{ t += $2 } END { printf "%.0f", t }')   # %d stops at 2 GiB in busybox
 	given_total=$total
+	message=
 	mkdir -p "$DIR/$name.download" || { setstate failed "cannot create $name.download in $SHOWDIR"; exit 1; }
 fi
 nparts=$(echo $parts | wc -w)

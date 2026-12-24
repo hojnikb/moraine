@@ -4,6 +4,7 @@
 # first instead of sshd or other system processes, so the box stays
 # reachable.
 #   llama-run llama ARGS...   -> llama-server (llama.cpp)
+#   llama-run bc250 ARGS...   -> llama-server of llama.cpp-bc250
 #   llama-run q36 ARGS...     -> q36-server (QuarkStar)
 #   llama-run p36 ARGS...     -> p36-server (PreonStar)
 #   llama-run swap ARGS...    -> llama-swap (server mode "swap"); it starts
@@ -26,6 +27,15 @@ swap)
 	# score (llama-run again). Keep it below them.
 	echo 300 > /proc/self/oom_score_adj 2>/dev/null
 	exec /usr/bin/llama-swap "$@" ;;
-*)
-	exec /usr/bin/llama-server "$@" ;;
+llama)
+	# Settings from Moraine 0.9 and 0.9.1, where the fork was the only
+	# llama.cpp, say "llama" for NVMe mode too; mainline doesn't know it.
+	case " $* " in *" --nvme-mode on "*) engine=bc250 ;; esac ;;
 esac
+FORK=/usr/lib/llama.cpp-bc250/llama-server
+if [ "$engine" = bc250 ]; then
+	[ -x "$FORK" ] && exec "$FORK" "$@"
+	echo "llama.cpp-bc250 is not installed ($FORK)" >&2
+	exit 1
+fi
+exec /usr/bin/llama-server "$@"

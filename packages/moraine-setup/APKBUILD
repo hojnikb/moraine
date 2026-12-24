@@ -1,12 +1,12 @@
 # Menu-driven setup for the Moraine.
 pkgname=moraine-setup
-pkgver=2.3
+pkgver=2.4
 pkgrel=0
 pkgdesc="Moraine setup tool (CU mode / WGP masks, governor, LLM server wizard and swap mode, vocabulary pruning)"
 url="https://github.com/hojnikb/moraine"
 arch="x86_64"
 license="MIT"
-depends="dialog jq ssl_client moraine-base llama-cpp-vulkan cyan-skillfish-governor-smu"
+depends="dialog jq ssl_client moraine-base llama-cpp-vulkan llama-cpp-bc250 cyan-skillfish-governor-smu"
 makedepends="build-base"
 replaces="bc250-setup"
 options="!check"

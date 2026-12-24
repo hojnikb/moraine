@@ -295,7 +295,7 @@ EOT
 <form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="speedtest"><button>Drive read-speed test</button></form>
 
 </div>
-<p class="hint">Benchmark with the active profile's settings: llama-bench (prompt 512 + generate 128 tokens) for llama.cpp profiles, q36-bench / p36-bench (2K and 4K context) for QuarkStar / PreonStar profiles. The LLM server is stopped while it runs.</p>
+<p class="hint">Benchmark with the active profile's settings: llama-bench (prompt 512 + generate 128 tokens) for llama.cpp profiles, q36-bench / p36-bench (2K and 4K context) for QuarkStar / PreonStar profiles. The LLM server is stopped while it runs. Models in NVMe mode are measured with one request to the running server instead.</p>
 <h3>Benchmark</h3><pre id="job_bench">$(cat /run/moraine/bench.txt 2>/dev/null | esc)</pre>
 <h3>Drive speed</h3><pre id="job_speedtest">$(cat /run/moraine/speedtest.txt 2>/dev/null | esc)</pre>
 </section>
@@ -477,14 +477,17 @@ EOT
 
 # ------------------------------------------------- Hugging Face page ---
 # The model files QuarkStar / PreonStar are made for (lists from moraine-setup).
-engine_models_card() {   # q36|p36|llama
+engine_models_card() {   # q36|p36|llama|bc250
 	local usb= list title
 	[ "$1" = llama ] || engine_installed "$1" || return 0
 	on_usb "$MODELS" && usb=1
 	if [ "$1" = llama ]; then
 		list=$LLAMA_MODELS
-		echo '<details open><summary>For llama.cpp: NemoChonk-Nano, Muse Glimmer 1.5</summary><p class="hint"><b>NemoChonk-Nano-95B-A7B</b> (Mistral 5 Nano) runs in NVMe mode: its experts stay on the drive and stream into a GPU expert cache. With the IQ3_XXS file <a href="https://github.com/hojnikb/llama.cpp-bc250" target="_blank">llama.cpp-bc250</a> measured 28 tokens/s balanced and 18-21 quality on one board (with a second copy on a USB drive, which it finds by itself). Put it on the M.2 drive. <b>Muse Glimmer 1.5 30B</b> stays in memory; its projector adds images and video.</p>'
-		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: NVMe-mode models (NemoChonk) read experts for every token and would be very slow from here.</div>'
+		echo '<details open><summary>For llama.cpp: Muse Glimmer 1.5</summary><p class="hint">llama.cpp is the default engine and runs nearly any GGUF that fits: search below for more. <b>Muse Glimmer 1.5 30B</b> does well on this board; its projector adds images and video.</p>'
+	elif [ "$1" = bc250 ]; then
+		list=$BC250_MODELS
+		echo '<details open><summary>For llama.cpp-bc250: NemoChonk-Nano, Qwen3.8 Flash Next (bigger than memory)</summary><p class="hint"><a href="https://github.com/hojnikb/llama.cpp-bc250" target="_blank">llama.cpp-bc250</a> is the BC-250 fork of llama.cpp, meant for mixture-of-experts models bigger than this board&#39;s memory, such as Qwen3.8 Flash Next and NemoChonk-Nano. Their experts stay on the drive and stream into a GPU expert cache (NVMe mode). <b>NemoChonk-Nano-95B-A7B</b> (Mistral 5 Nano) with the IQ3_XXS file measured 28 tokens/s balanced and 18-21 quality on one board (with a second copy on a USB drive, which it finds by itself). <b>Qwen3.8 Flash Next</b> is 125B: weights plus a 28.8 GB n-gram part, 63 to 78 GiB in all; the fork measured ~16 tokens/s balanced with an IQ3_XXS file. Put them on the M.2 drive.</p>'
+		[ -n "$usb" ] && echo '<div class="msg err">/models is on a USB drive: NVMe-mode models read experts for every token and would be very slow from here.</div>'
 	elif [ "$1" = p36 ]; then
 		list=$P36_MODELS
 		echo '<details><summary>For PreonStar: Qwen4 BCQ, Inkling 2 Mini, Qwen3.x</summary><p class="hint">The files PreonStar is tuned for: Qwen4-35B-A3B and Inkling 2 Mini in its own BCQ format (a folder, made with <a href="https://github.com/Trecto34/bcq-quant" target="_blank">bcq-quant</a>; for Qwen4 the project measured ~1,000 tokens/s prefill and ~105 tokens/s generation, ~150 with MTP, on one BC-250), also as the ThinkingCap, abliterated and Unbound finetunes, or as APEX GGUFs (add the mtp-*.gguf for speculative decoding), Inkling 2 Mini as IsValorum APEX-I quants (~84 tokens/s), plus the Qwen3.6 / Qwen3.8 files it shares with QuarkStar. Other quants may not load in PreonStar (the GGUFs still work with llama.cpp). Qwen4 reads its 11 GB n-gram table from disk for every token: keep it on an NVMe/SATA SSD. Saved to /models.</p>'
@@ -499,7 +502,7 @@ engine_models_card() {   # q36|p36|llama
 		if [ -e "$MODELS/$name" ]; then echo '<span class="ok">in /models</span>'
 		else
 			q="Download $(h "$name") ($size MiB) to /models?"
-			case $id in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud|ncom) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
+			case $id in q4|flash|qw4|bcq*|q4nano|q4micro|nc|ncud|ncom|fn[23]*) [ -n "$usb" ] && q="$q /models is on a USB drive: this model is read from disk while it generates and will be very slow." ;; esac
 			printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="url-download"><input type="hidden" name="url" value="%s"><input type="hidden" name="name" value="%s"><input type="hidden" name="total" value="%s"><input type="hidden" name="dest" value="%s"><button class="p">Download</button></form>' \
 				"$SELF" "'$q'" "$(h "$url")" "$(h "$name")" "$((size * 1048576))" "$MODELS"
 		fi
@@ -592,8 +595,9 @@ render_hf() {
 <main>
 $(library_card)
 <section class="card wide" data-tab="Download"><h2>Recommended</h2>
-<p class="hint">Files the engines' authors tested on this board. Saved to /models.</p>
+<p class="hint">Files that suit this board, most of them tested on it by the engines' authors. Saved to /models.</p>
 $(engine_models_card llama)
+$(engine_models_card bc250)
 $(engine_models_card q36)
 $(engine_models_card p36)
 </section>
@@ -671,6 +675,7 @@ function dl(repo, file, size) {
 	const f = document.getElementById('dlf');
 	f.repo.value = repo; f.file.value = file; f.total.value = size; f.submit();
 }
+const size = b => b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GiB' : mib(b);
 const dur = s => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
 	return h ? h + ' h ' + m + ' min' : m ? m + ' min ' + (s % 60) + ' s' : s + ' s'; };
 const post = (action, name) => '<form class="i" method="post" action="/cgi-bin/admin"><input type="hidden" name="action" value="' + action +
@@ -683,8 +688,12 @@ async function dls() {
 		if (a.length) d.innerHTML = '<table class="stack">' + a.map(x => {
 			const run = x.status === 'downloading' || x.status === 'starting' || x.status === 'pruning' || x.status === 'copying';
 			const pct = x.total ? Math.min(100, x.have * 100 / x.total) : 0;
-			let info = mib(x.have) + (x.total ? ' / ' + mib(x.total) + ' (' + pct.toFixed(1) + ' %)' : ' (size not known yet)');
-			if (run && x.rate > 0) info += '<br>' + (x.rate / 1048576).toFixed(1) + ' MiB/s' + (x.eta !== null ? ', about ' + dur(x.eta) + ' left' : '');
+			let info = size(x.have) + (x.total ? ' / ' + size(x.total) + ' (' + pct.toFixed(1) + ' %)' : ' (size not known yet)');
+			if (run) {
+				const left = x.rate > 0 && x.eta !== null ? '<b>about ' + dur(x.eta) + ' left</b>' : x.total > x.have ? 'working out the time left' : '';
+				const speed = x.rate > 0 ? (x.rate / 1048576).toFixed(1) + ' MiB/s' : '';
+				if (left || speed) info += '<br>' + [left, speed].filter(Boolean).join(', ');
+			}
 			else if (x.status === 'done' && x.started) info += '<br>finished';
 			const bar = run && !x.total ? '<progress></progress>' : '<progress value="' + (x.status === 'done' ? 100 : pct) + '" max="100"></progress>';
 			const cls = x.status === 'done' ? 'ok' : run || x.status === 'checking' ? 'warn' : 'bad';
@@ -791,7 +800,7 @@ validate_state() {
 		model_meta "$M_PATH"
 		if ! star_ok; then
 			if [ "$M_ENGINE" = p36 ]; then VERR="PreonStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini only)."
-			elif [ "$(q36_model_kind)" = nemochonk ]; then VERR="NemoChonk-Nano runs on llama.cpp (NVMe mode) only."
+			elif [ "$(q36_model_kind)" = nemochonk ]; then VERR="NemoChonk-Nano runs on llama.cpp-bc250 (NVMe mode) only."
 			elif model_pruned; then VERR="QuarkStar can't run a pruned vocabulary: use llama.cpp or PreonStar."
 			else VERR="QuarkStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini only)."; fi
 			return
@@ -820,19 +829,19 @@ validate_state() {
 		[ "$(q36_model_kind)" = flash ] && engine_set q36
 		return
 	fi
-	M_ENGINE=llama
 	model_meta "$M_PATH"
-	if nvme_candidate; then
+	# mainline or the fork; the fork whenever the model needs NVMe mode
+	engine_set "$( [ "$M_ENGINE" = bc250 ] && echo bc250 || echo llama)"
+	if [ "$MI_ARCH" = nemochonk ] && ! nvme; then VERR="NemoChonk-Nano needs llama.cpp-bc250, which is not installed."; return; fi
+	if nvme; then
 		# NVMe mode: the preset sets KV, batch and context cap
 		# (the preset also sets the batch; the editor shows no fields for them)
-		M_NVME=on M_KV=q8_0/q8_0 M_NP=1 M_FA=on
+		M_KV=q8_0/q8_0 M_NP=1 M_FA=on
 		{ is_uint "$M_UB" && [ "$M_UB" -ge 32 ]; } || M_UB=512
 		case $M_LM in dio|none|mmap) ;; *) M_LM=dio ;; esac
 		case $M_PRESET in fast|balanced|quality|quality-fast|quality-exact) ;; *) M_PRESET=balanced ;; esac
 		case $M_MOEWARM in on|off) ;; *) M_MOEWARM=on ;; esac
 		[ "$M_CTX" = 0 ] && M_CTX=auto
-	else
-		M_NVME=off
 	fi
 	case $M_KV in f16/f16|q8_0/q8_0|q8_0/q5_1|q8_0/q4_0|q4_0/q4_0|q5_1/q5_1) ;; *) VERR="Invalid KV cache type."; return ;; esac
 	[ "$M_CTX" = auto ] || { is_uint "$M_CTX" && [ "$M_CTX" -ge 512 ]; } || { VERR="Context: a number of at least 512, or Auto."; return; }
@@ -1101,16 +1110,26 @@ EOF
 		cat <<EOF
 <p class="hint"><b>$(h "${MI_NAME:-$(model_label "$M_PATH")}")</b> &middot; $(h "$MI_ARCH") &middot; $MI_LAYERS layers &middot; trained context ${MI_CTX:-?}$( [ -n "$note" ] && printf ' &middot; %s' "$(h "$note")")</p>
 EOF
-		if star_ok q36 || star_ok p36; then
-			cat <<EOF
-<div class="grid"><div><label>Inference engine</label><select name="engine" onchange="this.form.elements['do'][0].click()">
-<option value="llama"$(sel "$M_ENGINE" llama)>llama.cpp - any GGUF, all options</option>
-$(star_ok q36 && echo "<option value=\"q36\"$(sel "$M_ENGINE" q36)>$( [ "$(q36_model_kind)" = flash ] && echo "QuarkStar - SSD streaming, the only practical option on one board" || echo "QuarkStar - built for this model family, faster")</option>")
-$(star_ok p36 && echo "<option value=\"p36\"$(sel "$M_ENGINE" p36)>PreonStar - QuarkStar fork, BC-250 tuned$( [ "$(q36_model_kind)" = inkling ] && echo ', fastest for Inkling')</option>")
-</select><p class="hint">QuarkStar and PreonStar are dedicated engines for a few model families (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini; QuarkStar also Flash Next and Muse Glimmer 1.5; PreonStar also BCQ folders), tuned on the BC-250. Only the projects' release files are guaranteed to load; API keys on PreonStar (and in swap mode), no web chat. Alpha software.$( [ "$(q36_model_kind)" = qwen4 ] && echo ' Qwen4: PreonStar is the fastest (BCQ folders run only there); every engine reads the 11 GB n-gram table from disk per token, so keep the model on an SSD.')</p></div></div>
-EOF
+		if [ -n "$MI_BCQ" ]; then
+			echo '<input type="hidden" name="engine" value="p36">'
 		else
-			echo '<input type="hidden" name="engine" value="llama">'
+			cat <<EOF
+<div class="grid"><div style="grid-column:1/-1"><label>Inference engine</label><select name="engine" onchange="this.form.elements['do'][0].click()">
+$(nvme_candidate && bc250_installed || echo "<option value=\"llama\"$(sel "$M_ENGINE" llama)>llama.cpp - the default: any GGUF, all options</option>")
+$(bc250_installed && echo "<option value=\"bc250\"$(sel "$M_ENGINE" bc250)>$(nvme_candidate && echo "llama.cpp-bc250 - NVMe mode, made for models this size" || echo "llama.cpp-bc250 - fork, meant for bigger MoE models")</option>")
+$(star_ok q36 && echo "<option value=\"q36\"$(sel "$M_ENGINE" q36)>QuarkStar - $( [ "$(q36_model_kind)" = flash ] && echo "SSD streaming" || echo "built for this model family, faster")</option>")
+$(star_ok p36 && echo "<option value=\"p36\"$(sel "$M_ENGINE" p36)>PreonStar - QuarkStar fork, BC-250 tuned$( [ "$(q36_model_kind)" = inkling ] && echo ', fastest for Inkling')</option>")
+</select>
+$( if [ "$M_ENGINE" = bc250 ] && ! nvme; then
+	echo '<div class="msg">llama.cpp-bc250 is meant for bigger mixture-of-experts models, such as Qwen3.8 Flash Next and NemoChonk-Nano, that don&#39;t fit in memory. This one fits: plain llama.cpp is newer and the better pick, unless you want to compare.</div>'
+elif [ "$M_ENGINE" = llama ] && bc250_installed; then
+	echo '<p class="hint">llama.cpp-bc250 is the BC-250 fork, meant for bigger mixture-of-experts models such as Qwen3.8 Flash Next and NemoChonk-Nano. Moraine picks it by itself when a model needs it.</p>'
+fi )
+$( if star_ok q36 || star_ok p36; then cat <<EOX
+<p class="hint">QuarkStar and PreonStar are dedicated engines for a few model families (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini; QuarkStar also Flash Next and Muse Glimmer 1.5; PreonStar also BCQ folders), tuned on the BC-250. Only the projects' release files are guaranteed to load; API keys on PreonStar (and in swap mode), no web chat. Alpha software.$( [ "$(q36_model_kind)" = qwen4 ] && echo ' Qwen4: PreonStar is the fastest (BCQ folders run only there); every engine reads the 11 GB n-gram table from disk per token, so keep the model on an SSD.')</p>
+EOX
+fi )</div></div>
+EOF
 		fi
 		if [ -n "$cand" ]; then
 			cat <<EOF
@@ -1125,7 +1144,7 @@ EOF
 		if nvme; then
 			printf '<input type="hidden" name="kv" value="q8_0/q8_0"><input type="hidden" name="np" value="1"><input type="hidden" name="ub" value="%s"><input type="hidden" name="lm" value="%s"><input type="hidden" name="fa" value="on">\n' "$(h "$M_UB")" "$(h "$M_LM")"
 			cat <<EOF
-<div class="msg">NVMe mode: all $(hmib "$(model_size_mib "$M_PATH")") of this mixture-of-experts model run on this board. Every layer is on the GPU; the routed experts stay on the drive and are fetched into a GPU expert cache when a token asks for them.$(on_usb "$M_PATH" && echo ' <b>This copy is on a USB drive: expect several times the speed from the M.2 drive.</b>')</div>
+<div class="msg">This runs on llama.cpp-bc250, the fork made for models like it, in NVMe mode: all $(hmib "$(model_size_mib "$M_PATH")") of this mixture-of-experts model run on this board. Every layer is on the GPU; the routed experts stay on the drive and are fetched into a GPU expert cache when a token asks for them.$(on_usb "$M_PATH" && echo ' <b>This copy is on a USB drive: expect several times the speed from the M.2 drive.</b>')</div>
 <div class="grid">
 <div><label>Preset</label><select name="preset">
 <option value="balanced"$(sel "$M_PRESET" balanced)>balanced - default, cached understudies for experts on disk</option>
@@ -1569,7 +1588,7 @@ port=$(conf_get "$LLAMA_CONF" LLAMA_PORT); : "${port:=8080}"
 host=${HTTP_HOST%%:*}; : "${host:=$(hostname)}"
 healthy=no
 /usr/libexec/moraine/llm-ready 2 && healthy=yes
-engine=$(conf_get "$LLAMA_CONF" LLAMA_ENGINE); : "${engine:=llama}"
+engine=$(conf_engine)
 swaprun=
 if [ "$mode" = swap ] && [ "$running" = yes ]; then
 	k=$(conf_get "$LLAMA_CONF" LLAMA_API_KEY)

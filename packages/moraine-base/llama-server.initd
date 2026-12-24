@@ -1,8 +1,8 @@
 #!/sbin/openrc-run
-# The LLM server: llama.cpp (llama-server), QuarkStar (q36-server) or
-# PreonStar (p36-server), chosen by LLAMA_ENGINE. Shipped by moraine-base (replaces the copy in
-# llama-cpp-vulkan) so the service logic can change without rebuilding an
-# engine. Settings: /etc/conf.d/llama-server (moraine-setup).
+# The LLM server: llama.cpp or llama.cpp-bc250 (llama-server), QuarkStar
+# (q36-server) or PreonStar (p36-server), chosen by LLAMA_ENGINE. Shipped by
+# moraine-base so the service logic can change without rebuilding an engine.
+# Settings: /etc/conf.d/llama-server (moraine-setup).
 #
 # LLAMA_MODE="swap": llama-swap serves every profile on the one port and
 # starts the engine a request's "model" names (one at a time), from
@@ -69,6 +69,43 @@ wait_model() {
 		sleep 1
 	done
 	return 0
+}
+
+# Can the llama user open these files? (home folders on other disks are
+# usually private: 0700, belonging to a user this system doesn't know)
+llama_can_read() {
+	local f
+	for f in "$@"; do
+		[ -e "$f" ] || continue            # not there: another problem
+		[ -d "$f" ] && f=$f/bcq.json
+		su -s /bin/sh llama -c 'test -r "$1"' sh "$f" 2>/dev/null || return 1
+	done
+	return 0
+}
+
+# Every file the engines may be asked to open, one per line: the model, the
+# projector or draft head in its arguments, and in swap mode those of all
+# profiles, plus what the model search found (for profiles made later).
+model_files() {
+	printf '%s\n' "$LLAMA_MODEL" $LLAMA_ARGS | grep '^/'
+	[ "$LLAMA_MODE" = swap ] || return 0
+	sed -n "s/^M_\(PATH\|MMPROJ\)='\(.*\)'\$/\2/p" /etc/moraine/profiles/*.profile 2>/dev/null
+	cut -f1,3 /run/moraine/models.idx 2>/dev/null | grep -v '	/root/' | cut -f1
+}
+
+# If not, the service gets CAP_DAC_READ_SEARCH: it may read files whatever
+# their permissions say, and still runs as llama and can't write them.
+# Only then, because it covers every file on the system, not just models.
+allow_private_models() {
+	local f
+	while IFS= read -r f; do
+		llama_can_read "$f" && continue
+		capabilities="^cap_dac_read_search"
+		einfo "$f is private to another user: starting with permission to read it"
+		return 0
+	done <<-EOT
+	$(model_files | sort -u)
+	EOT
 }
 
 # Larger readahead on the disk holding the model: flash sticks read far
@@ -197,6 +234,8 @@ start_pre() {
 	# Where this run's output starts, for the load progress display.
 	_log_offset=$(stat -c %s "$output_log" 2>/dev/null || echo 0)
 
+	allow_private_models
+
 	# llama.cpp-bc250 keeps its warm-start lists in ~/.cache/llama.cpp-bc250
 	supervise_daemon_args="$supervise_daemon_args --env HOME=/var/lib/llama"
 
@@ -230,7 +269,13 @@ start_pre() {
 		return 0 ;;
 	esac
 
-	command_args="llama --host ${LLAMA_HOST:-0.0.0.0} --port ${LLAMA_PORT:-8080}"
+	# llama.cpp (mainline), or llama.cpp-bc250 for NVMe mode
+	local e=llama
+	if [ "$LLAMA_ENGINE" = bc250 ]; then
+		[ -x /usr/lib/llama.cpp-bc250/llama-server ] || { fail "llama.cpp-bc250 is not installed"; return 1; }
+		e=bc250
+	fi
+	command_args="$e --host ${LLAMA_HOST:-0.0.0.0} --port ${LLAMA_PORT:-8080}"
 	if [ "$LLAMA_MODE" = router ]; then
 		command_args="$command_args --models-preset $LLAMA_PRESET --models-max ${LLAMA_MODELS_MAX:-1}"
 		[ "${LLAMA_WEBUI:-yes}" = yes ] || command_args="$command_args --no-webui"

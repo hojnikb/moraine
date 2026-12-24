@@ -16,7 +16,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.9.1, early and experimental. It boots, it loads models, it answers
+> **Status:** version 0.9.2, early and experimental. It boots, it loads models, it answers
 > questions. Occasionally it answers them *correctly*. Rough edges are
 > included free of charge. [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are very welcome;
 > complaints about the jokes will be read aloud to the board, which has
@@ -26,15 +26,19 @@ use is a megabyte the model gets.** It will bring this up at parties.
 
 ## Features
 
-- **Boots straight into an LLM server.** [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250),
-  llama.cpp with patches for this board, serves `/v1/chat/completions`,
-  `/v1/models` and friends over Vulkan, plus an optional web chat UI for
-  when you want to talk to it like a person instead of like a `curl`
-  command. Mixture-of-experts models several times the size of the board's
-  memory, like the 95B NemoChonk-Nano or the 125B Flash Next, run in **NVMe
-  mode**: the experts stay on the drive and are called up into a GPU expert
-  cache when a token needs them. 28 tokens/s from a 95B model on a mining
-  board is not a typo; it surprised us too.
+- **Boots straight into an LLM server.** [llama.cpp](https://github.com/ggml-org/llama.cpp),
+  straight from upstream, serves `/v1/chat/completions`, `/v1/models` and
+  friends over Vulkan, plus an optional web chat UI for when you want to
+  talk to it like a person instead of like a `curl` command.
+- **A second llama.cpp for models that don't fit.**
+  [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250), a fork with
+  patches for this board, is one choice away. It is meant for the big
+  mixture-of-experts models, several times the size of the board's memory,
+  like the 95B NemoChonk-Nano or the 125B Flash Next: in **NVMe mode** the
+  experts stay on the drive and are called up into a GPU expert cache when a
+  token needs them. Moraine picks it by itself for a model that needs it. 28
+  tokens/s from a 95B model on a mining board is not a typo; it surprised us
+  too.
 - **Updates without reflashing.** Two system slots: an update downloads the
   next release from GitHub into the slot that isn't running, keeps your
   settings, profiles, models and home folders, and boots it once. If it doesn't come up,
@@ -249,6 +253,36 @@ bookshelf. Give it a proper PSU and a fan that means business.
 `http://<box>:8081/` is the admin page (same login). `moraine-status` shows
 memory, GPU state, storage link speed and server health on one screen, for when you want to know what it's doing without asking it
 and getting a 400-word answer.
+
+## What's new in 0.9.2
+
+- **llama.cpp is mainline again, and the fork is an option.** 0.9 and 0.9.1
+  shipped [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) as
+  the only llama.cpp. The default engine is now unpatched upstream
+  llama.cpp, b13687. The fork, now rev 42 (llama.cpp b13666), is an engine
+  of its own and says what it is for: mixture-of-experts models bigger than
+  the board's memory, such as Qwen3.8 Flash Next and NemoChonk-Nano. Models
+  that need its NVMe mode get it without asking, and profiles from 0.9 and
+  0.9.1 that use NVMe mode keep running on it.
+- **Fixed: "Permission denied" for models on other drives.** Models in
+  another system's private home folder (a Hugging Face cache, usually) were
+  found, but the server wasn't allowed to open them. It now starts with
+  permission to read such files, only when it needs that, and never to write
+  them.
+- **Fixed: downloads of whole repositories showed 2048 MB**, whatever their
+  real size, and therefore no time left. Both are right now, and the time
+  left is where you look first.
+- **Flash Next is on the fork's download list:** ISTA-DASLab's GSQ-RCO
+  files, IQ3_XXS first, with the vision projector. Each is two parts, 63 to
+  78 GiB together, and comes down in one go.
+- **Fixed: the wrong vision projector could be offered.** With projectors of
+  several models in `/models`, files called `mmproj-MODEL...` weren't matched
+  to their model by name.
+- **System updates work on real hardware.** The first one on an actual
+  BC-250, 0.9 to 0.9.1, went through.
+- **Benchmarks work in NVMe mode.** `llama-bench` tried to load all of a
+  model that doesn't fit; the running server is now asked for its own speed
+  instead.
 
 ## What's new in 0.9.1
 
@@ -749,7 +783,8 @@ take.
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
 | Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
 | GPU driver | Mesa 26.3.3 (mainline), RADV only, built without LLVM |
-| Inference | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 41.5 (llama.cpp b13586 + BC-250 patches: NVMe mode, fused Inkling ops), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| Inference | [llama.cpp](https://github.com/ggml-org/llama.cpp) b13687 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| For big MoE models | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 42 (llama.cpp b13666 + BC-250 patches: NVMe mode, fused Inkling ops), optional engine, `llama-server-bc250` / `llama-bench-bc250` |
 | Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `994b292`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini |
 | Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `174d477`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini (GGUF and BCQ) |
 | Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v286 (upstream release binary), for swap mode |
@@ -852,7 +887,8 @@ packages/
   moraine-admin/                web admin page (busybox httpd CGI, ui.css with the themes)
   bc250-amdgpu-40cu/            patched amdgpu.ko, pinned to the linux-lts version
   quarkstar/, preonstar/        the two small engines
-  llama-cpp-vulkan/             llama.cpp-bc250 (upstream llama.cpp + the fork's patches)
+  llama-cpp-vulkan/             llama.cpp (mainline), the default engine
+  llama-cpp-bc250/              llama.cpp-bc250 (upstream llama.cpp + the fork's patches)
   llama-swap/                   llama-swap (release binary), for swap mode
   cyan-skillfish-governor-smu/  GPU governor + service + config
   mesa-radv-minimal/            RADV-only Mesa

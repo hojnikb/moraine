@@ -86,6 +86,7 @@ ENGINE=$(conf LLAMA_ENGINE); : "${ENGINE:=llama}"
 case $ENGINE in
 	q36) PROC=q36-server ENGNAME=QuarkStar ;;
 	p36) PROC=p36-server ENGNAME=PreonStar ;;
+	bc250) PROC=llama-server ENGNAME=llama.cpp-bc250 ;;
 	*) PROC=llama-server ENGNAME=llama-server ;;
 esac
 MMPROJ=$(conf LLAMA_ARGS | sed -n 's/.*--mmproj \([^ ]*\).*/\1/p')
@@ -273,7 +274,7 @@ while :; do
 		draw 0 "Streaming setup" "$detail; the rest is read on demand (${el}s)"
 	elif load_done; then
 		draw 99 "Preparing" "allocating KV cache, warming up (${el}s)"
-	elif [ "$ENGINE" != llama ] && [ "$rb" -ge $((TOTAL * 98 / 100)) ]; then
+	elif [ "$PROC" != llama-server ] && [ "$rb" -ge $((TOTAL * 98 / 100)) ]; then
 		draw 99 "Preparing" "uploading to the GPU, allocating context (${el}s)"
 	elif [ "$rb" -gt 0 ] || [ "$p_dots" -gt 0 ]; then
 		if [ "$rb" -gt $((TOTAL / 100)) ]; then
