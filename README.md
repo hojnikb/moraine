@@ -1,4 +1,9 @@
-# Moraine
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/moraine-logo-dark.png">
+    <img src="assets/moraine-logo-light.png" alt="Moraine" width="440">
+  </picture>
+</h1>
 
 **Your retired crypto-mining board has been reskilled. It does AI now.**
 
