@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/moraine-logo-dark.png">
-    <img src="assets/moraine-logo-light.png" alt="Moraine" width="440">
+    <img src="assets/moraine-logo-light.png" alt="Moraine" width="600">
   </picture>
 </h1>
 
