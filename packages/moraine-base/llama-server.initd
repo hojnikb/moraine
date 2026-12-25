@@ -316,7 +316,7 @@ start_post() {
 	3)  # cancelled with D on the console, or by moraine-llama-cancel
 		/usr/sbin/moraine-llama-cancel --quiet
 		if [ -e /run/moraine/llama-disable ]; then
-			rc-update del "$RC_SVCNAME" default >/dev/null 2>&1
+			/usr/libexec/moraine/llama-autostart off
 			fail "loading cancelled; disabled at boot (re-enable in moraine-setup)"
 		else
 			fail "loading cancelled"

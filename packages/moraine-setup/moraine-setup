@@ -109,6 +109,84 @@ factory_map() {
 	done
 }
 
+# Was this WGP enabled at the factory? Boards differ: mostly WGP 0-2 in every
+# shader array, but some have other ones fused off. From the driver's log.
+wgp_stock() {   # se sh wgp
+	local f
+	f=$(dmesg 2>/dev/null | sed -n "s/.*bc250-40cu[^:]*: mode=[0-9]* se=$1 sh=$2 CC=\(0x[0-9a-f]*\)->.*/\1/p" | head -n1)
+	if [ -n "$f" ]; then [ $(( (f >> 16 >> $3) & 1 )) = 0 ]; else [ "$3" -le 2 ]; fi
+}
+
+# The settings a test or an error belongs to, for the GPU log
+gpu_settings() {
+	echo "$(dmesg 2>/dev/null | sed -n 's/.*active_cu_number \([0-9]*\).*/\1/p' | tail -n1) CUs, masked ${1:-$(mask_current)}, $(gov_get frequency-range max) MHz at $(gov_points | awk -v m="$(gov_get frequency-range max)" '$1 <= m { v = $2 } END { print v }') mV" |
+		sed 's/masked ,/no mask,/'
+}
+
+# Compare the GPU's results with the CPU's for a while, under full load.
+# Stops the LLM server if it runs, and starts it again.
+gpu_test_run() {   # seconds
+	local rc out="$TMP/gputest" was= w peak=0 t
+	llama_running && was=1
+	[ -n "$was" ] && { echo "Stopping the LLM server for the test ..."; rc-service llama-server stop >/dev/null 2>&1; sleep 2; }
+	echo "Settings: $(gpu_settings)"
+	# in the log before the start: if the board freezes, this is what it was doing
+	moraine-gpulog note "GPU test: started ($(gpu_settings))"; sync
+	moraine-gputest -t "$1" > "$out" 2>&1 &
+	w=$!
+	tail -f "$out" & t=$!
+	local h n c
+	for h in /sys/class/hwmon/hwmon*; do [ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] && break; done
+	while kill -0 $w 2>/dev/null; do
+		n=$(cat "$h/temp1_input" 2>/dev/null); n=$((${n:-0} / 1000)); [ "$n" -gt "$peak" ] && peak=$n
+		sleep 1
+	done
+	wait $w; rc=$?
+	sleep 1; kill $t 2>/dev/null; wait $t 2>/dev/null
+	c=$(sed -n 's/^result: //p' "$out" | tail -n1)
+	[ "$rc" = 1 ] && c="wrong results: $c"
+	[ -n "$c" ] || c="could not run: $(tail -n1 "$out")"
+	moraine-gpulog note "GPU test: $c; up to $peak C ($(gpu_settings))"
+	echo "Hottest: $peak C"
+	echo
+	case $rc in
+	0) echo "Every result was right. That covers these settings and this temperature;
+a longer test or a warmer room can still find something." ;;
+	1) echo "The GPU calculates WRONG with these settings, even if nothing crashes.
+Try in this order:
+  1. more voltage: 20 mV more at the highest clock, then test again
+  2. a lower highest clock
+  3. 24 CUs. If those pass, an unlocked unit is the problem: enable 40 CUs
+     again, disable WGPs one at a time, and test after each reboot" ;;
+	3) echo "The GPU stopped answering. Reboot, then try more voltage, a lower
+clock or fewer compute units." ;;
+	esac
+	[ -n "$was" ] && [ "$rc" != 3 ] && { echo; echo "Starting the LLM server again."; cli_restart start; }
+	return $rc
+}
+
+gpu_test_menu() {
+	local v
+	v=$(d --title "GPU test" --menu \
+"Runs calculations on every active compute unit at full load and compares
+each result with the CPU's. A weak unit or too little voltage gives
+wrong numbers long before it crashes.
+
+The LLM server is stopped meanwhile. Results go to the GPU log.
+Now: $(gpu_settings)" 0 0 3 \
+		120  "2 minutes: finds obvious problems" \
+		600  "10 minutes: until the board is properly hot" \
+		3600 "1 hour: before trusting new settings") || return 0
+	clear
+	gpu_test_run "$v"
+	printf '\nPress Enter to go back. '; read -r _
+}
+
+gpu_report_show() {
+	moraine-gpu-report > "$TMP/gpureport" 2>&1
+	d --title "GPU report (also: moraine-gpu-report in a shell)" --textbox "$TMP/gpureport" 0 0
+}
+
 cu_menu() {
 	local mode mask cus fmap choice
 	while :; do
@@ -124,15 +202,19 @@ ${fmap:+
 Factory layout (from this boot's unlock log):
 $fmap
 }
-Changes take effect after a reboot." 0 0 0 \
+Changes take effect after a reboot." 0 0 6 \
 			unlock  "Enable 40 CU mode (all 5 WGPs per shader array)" \
 			stock   "Disable - stock 24 CU" \
+			test    "Test the GPU with the current settings" \
+			report  "GPU report: errors, heat, what stands out" \
 			mask    "Advanced: choose WGPs to disable" \
 			clear   "Advanced: clear all WGP masks") || return 0
 
 		case $choice in
 		unlock) set_cu_mode 3 ;;
 		stock)  set_cu_mode 0 ;;
+		test)   gpu_test_menu ;;
+		report) gpu_report_show ;;
 		mask)   wgp_mask_menu ;;
 		clear)
 			if [ -n "$(mask_current)" ]; then
@@ -149,9 +231,9 @@ set_cu_mode() {
 		yesno "40 CU mode adds ~30 W at the same clock and runs hotter.
 The governor profile caps at 1500 MHz / 900 mV for that reason.
 
-If you see GPU hangs, wrong output or crashes afterwards, some of the
-unlocked WGPs on your board may be bad: mask them under
-\"Advanced: choose WGPs to disable\".
+The factory switched these units off, and on some boards for a reason.
+Run \"Test the GPU\" after the reboot. If it finds wrong results, or the
+board hangs: a little more voltage first, then mask the bad WGPs.
 
 Enable 40 CU mode?" "40 CU mode" || return 0
 	fi
@@ -162,6 +244,7 @@ Enable 40 CU mode?" "40 CU mode" || return 0
 		echo "options amdgpu bc250_cc_write_mode=$1" >> "$CU_CONF"
 	fi
 	NEED_REBOOT=1
+	moraine-gpulog note "settings: CU mode $1 from the next boot"
 	msg "Saved. $( [ "$1" = 3 ] && echo 'All 40 CUs' || echo 'Stock 24 CUs' ) after the next reboot."
 }
 
@@ -177,7 +260,7 @@ wgp_mask_menu() {
 			while [ $w -lt 5 ]; do
 				tag="$se.$sh.$w"
 				case $cur in *",$tag,"*) state=on ;; *) state=off ;; esac
-				if [ $w -le 2 ]; then label="SE$se SH$sh WGP$w  (CUs $((w*2)),$((w*2+1)) - stock)"
+				if wgp_stock $se $sh $w; then label="SE$se SH$sh WGP$w  (CUs $((w*2)),$((w*2+1)) - stock)"
 				else label="SE$se SH$sh WGP$w  (CUs $((w*2)),$((w*2+1)) - unlocked)"; fi
 				args="$args $tag \"$label\" $state"
 				w=$((w + 1))
@@ -190,9 +273,10 @@ wgp_mask_menu() {
 	sel=$(eval d --title "\"Disable WGPs\"" --separate-output --checklist \
 "\"Tick the WGPs to DISABLE (one WGP = 2 CUs).
 
-Typical use: in 40 CU mode, a board whose unlocked WGP 3 or 4 in some
-shader array fails stability tests. Test one WGP at a time: mask all
-unlocked WGPs but one, run a long benchmark, repeat.\"" 0 0 20 $args) || return 0
+Typical use: in 40 CU mode, a board where an unlocked WGP is bad. To find
+it: disable one, reboot, run the GPU test, and go on to the next until
+the test passes. Uneven arrays cost speed: on one board 38 CUs ran at
+90 %, 36 and 32 at 85 % of 40.\"" 0 0 20 $args) || return 0
 
 	list=$(echo "$sel" | tr '\n' ',' | sed 's/,$//')
 	# Refuse to disable a whole shader array.
@@ -208,6 +292,7 @@ unlocked WGPs but one, run a long benchmark, repeat.\"" 0 0 20 $args) || return 
 		printf '# Written by moraine-setup. Format SE.SH.WGP (1 WGP = 2 CUs).\noptions amdgpu disable_cu=%s\n' "$list" > "$MASK_CONF"
 	fi
 	NEED_REBOOT=1
+	moraine-gpulog note "settings: masked WGPs ${list:-none} from the next boot"
 	msg "Saved. Disabled WGPs after reboot: ${list:-none}"
 }
 
@@ -275,7 +360,7 @@ gov_menu() {
 		items=$(awk '{ printf "%s MHz @ %s mV\\n", $1, $2 }' "$pts")
 		choice=$(d --title "GPU clocks & voltage" --cancel-label "Back" --menu \
 "Voltage/frequency points (the governor interpolates between them;
-a single point means a fixed clock, like the stock board):
+a single point is a fixed clock that only drops when it gets too hot):
 $(printf "$items" | sed 's/^/   /')
 
 Clock range used: $min - $max MHz
@@ -2080,6 +2165,7 @@ Save as a profile and run it?" 0 0; then
 				mkdir -p "$PROFILE_DIR"
 				state_save "$(profile_file "$name")"
 				state_save
+				"$AUTOSTART" first
 				echo "$name" > "$ACTIVE_FILE"
 				if [ "$(server_mode)" = swap ]; then
 					swap_refresh
@@ -2271,8 +2357,8 @@ swap_activate() {   # name
 	err=$(gen_swap_yaml "$1") || { msg "Could not write the llama-swap configuration:
 $err" "Swap mode"; return 1; }
 	write_swap_conf "$1"
+	"$AUTOSTART" first
 	echo "$1" > "$ACTIVE_FILE"
-	rc-update add llama-server default >/dev/null 2>&1
 	: > /run/moraine-no-load-progress
 	rc-service llama-server restart >/dev/null 2>&1
 	rm -f /run/moraine-no-load-progress
@@ -2341,6 +2427,7 @@ $err" "Server mode"; return 0; }
 
 PROFILE_DIR=/etc/moraine/profiles
 ACTIVE_FILE=/etc/moraine/active-profile
+AUTOSTART=/usr/libexec/moraine/llama-autostart
 
 profile_active() { cat "$ACTIVE_FILE" 2>/dev/null; }
 profile_file() { echo "$PROFILE_DIR/$1.profile"; }
@@ -2435,8 +2522,8 @@ $M_PATH" "Profile"; return 1; }
 	fi
 	state_save                 # becomes the wizard default
 	write_llama_conf
+	"$AUTOSTART" first
 	echo "$1" > "$ACTIVE_FILE"
-	rc-update add llama-server default >/dev/null 2>&1
 	off=$(stat -c %s /var/log/llama-server.log 2>/dev/null || echo 0)
 	: > /run/moraine-no-load-progress
 	rc-service llama-server restart >/dev/null 2>&1
@@ -3259,9 +3346,13 @@ apply_changes() {
 	local ok off rc
 	for s in moraine-gtt; do rc-update add "$s" sysinit >/dev/null 2>&1; done
 	rc-update add "$GOV_SVC" default >/dev/null 2>&1
-	# A saved LLM configuration re-enables the server unless it was just
-	# disabled from the menu (then RESTART_LLAMA is cleared).
-	[ -n "$RESTART_LLAMA" ] && rc-update add llama-server default >/dev/null 2>&1
+	# Start at boot is the user's setting (llama-autostart); saving a model
+	# doesn't change it. If it is off and nothing runs, ask before loading.
+	if [ -n "$RESTART_LLAMA" ] && [ -z "$NEED_REBOOT" ] && ! llama_enabled && ! llama_running; then
+		yesno "Saved. \"Start at boot\" is off and stays off.
+
+Load the model now?" "LLM server" || RESTART_LLAMA=
+	fi
 	mkdir -p /etc/moraine && : > /etc/moraine/setup.done
 
 	if [ -n "$RESTART_GOV" ]; then gov_restart; RESTART_GOV=; fi
@@ -3390,12 +3481,13 @@ llama_run_toggle() {
 
 llama_boot_toggle() {
 	if llama_enabled; then
-		rc-update del llama-server default >/dev/null 2>&1
-		msg "llama-server will no longer start at boot.$(llama_running && printf '\n(It is still running now; stop it from the menu if you want.)')" "Start at boot"
+		"$AUTOSTART" off
+		msg "llama-server will no longer start at boot. Activating or
+editing profiles doesn't turn this back on.$(llama_running && printf '\n(It is still running now; stop it from the menu if you want.)')" "Start at boot"
 	else
 		[ -r "$(conf_get "$LLAMA_CONF" LLAMA_MODEL)" ] || {
 			msg "No usable model is configured yet. Create a profile first." "Start at boot"; return 0; }
-		rc-update add llama-server default >/dev/null 2>&1
+		"$AUTOSTART" on
 		msg "llama-server will start at boot." "Start at boot"
 	fi
 }
@@ -3495,13 +3587,16 @@ hardware_menu() {
 	while :; do
 		c=$(d --title "GPU and memory" --cancel-label "Back" --menu \
 "Compute units and the memory pool change at the next reboot, clocks and
-voltage at once." $(menu_dims 2 4 0) \
+voltage at once." $(menu_dims 2 6 0) \
 			cu      "Compute units: $( [ "$(cu_mode_current)" = 3 ] && echo "40 CU mode" || echo "stock 24 CU")" \
 			gov     "Clocks and voltage: up to $(gov_get frequency-range max) MHz" \
 			mem     "Memory pool for the GPU: $(hmib "$(gpu_budget_mib)")" \
+			test    "Test the GPU: does it calculate correctly?" \
+			report  "GPU report: errors, heat, what stands out" \
 			monitor "Live monitor (amdgpu_top)") || return 0
 		case $c in
 		cu) cu_menu ;; gov) gov_menu ;; mem) gtt_menu ;; monitor) gpu_monitor ;;
+		test) gpu_test_menu ;; report) gpu_report_show ;;
 		esac
 	done
 }
@@ -3600,18 +3695,18 @@ cli_main() {
 			state_save; swap_activate "$2" >/dev/null
 		else
 			state_save; write_llama_conf
+			"$AUTOSTART" first
 			echo "$2" > "$ACTIVE_FILE"
-			rc-update add llama-server default >/dev/null 2>&1
 			cli_restart restart
 		fi ;;
 	start) cli_restart start ;;
 	stop)  rc-service llama-server stop >/dev/null 2>&1 || moraine-llama-cancel --quiet ;;
 	boot)
 		case $2 in
-			on)  rc-update add llama-server default >/dev/null 2>&1 ;;
-			off) rc-update del llama-server default >/dev/null 2>&1 ;;
+			on|off) "$AUTOSTART" "$2" ;;
 			*) return 64 ;;
 		esac ;;
+	gputest) gpu_test_run "${2:-120}" ;;
 	bench)
 		# llama-bench with the active profile's settings; stops the server
 		# while it runs (the model can't be loaded twice), restarts after.

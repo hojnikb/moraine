@@ -1,0 +1,28 @@
+# GPU correctness test: compares compute results with the CPU's under load.
+pkgname=moraine-gputest
+pkgver=1.0
+pkgrel=0
+pkgdesc="Does the GPU calculate correctly under load? (compute units, voltage)"
+url="https://github.com/hojnikb/moraine"
+arch="x86_64"
+license="MIT"
+depends="vulkan-loader"
+makedepends="build-base glslang vulkan-headers vulkan-loader-dev"
+options="!check"
+source="
+	gputest.c
+	gputest.comp
+	"
+
+build() {
+	cd "$srcdir"
+	glslangValidator -V --target-env vulkan1.1 --vn gputest_spv gputest.comp -o gputest.spv.h
+	# no fused multiply-add: the shader rounds twice as well
+	gcc -O3 -march=znver2 -ffp-contract=off -Wall -I. gputest.c -o moraine-gputest -lvulkan -lpthread
+}
+
+package() {
+	install -Dm755 "$srcdir"/moraine-gputest "$pkgdir"/usr/bin/moraine-gputest
+}
+
+sha512sums=""

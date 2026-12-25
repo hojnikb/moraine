@@ -1,0 +1,39 @@
+#!/bin/sh
+# llama-autostart: does the LLM server start at boot?
+#
+#   llama-autostart on|off    the user's choice; it sticks
+#   llama-autostart first     a model is being put to use: turn it on, but
+#                             only if nobody has ever decided and no profile
+#                             was in use before
+#   llama-autostart get       yes | no
+#
+# Everything that touches the llama-server runlevel link goes through here.
+# Up to 0.9.2, activating a profile, saving one in the wizard or a config on
+# the boot partition ran "rc-update add" every time, so a switched-off
+# auto-start came back by itself.
+
+CHOICE=/etc/moraine/llama-autostart          # "yes" or "no"
+LINK=/etc/runlevels/default/llama-server
+ACTIVE=/etc/moraine/active-profile
+
+set_to() {
+	mkdir -p /etc/moraine
+	echo "$1" > "$CHOICE"
+	if [ "$1" = yes ]; then
+		[ -e "$LINK" ] || rc-update add llama-server default >/dev/null 2>&1
+	else
+		[ ! -e "$LINK" ] || rc-update del llama-server default >/dev/null 2>&1
+	fi
+}
+
+case $1 in
+on)  set_to yes ;;
+off) set_to no ;;
+first)
+	case $(cat "$CHOICE" 2>/dev/null) in yes|no) exit 0 ;; esac
+	if [ -e "$LINK" ]; then echo yes > "$CHOICE"
+	elif [ -s "$ACTIVE" ]; then echo no > "$CHOICE"   # switched off before 0.9.4
+	else set_to yes; fi ;;
+get) [ -e "$LINK" ] && echo yes || echo no ;;
+*) echo "usage: $0 on|off|first|get" >&2; exit 64 ;;
+esac

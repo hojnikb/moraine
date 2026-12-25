@@ -1,5 +1,11 @@
 # amdgpu.ko rebuilt from the matching kernel.org source with the BC-250
-# 40 CU unlock patch, installed to /lib/modules/<kver>/updates/.
+# compute unit patch (40 CU unlock, WGP masks, checks), installed to
+# /lib/modules/<kver>/updates/.
+#
+# bc250-cu.patch is Moraine's rebase of duggasco's bc250-40cu-unlock. It is
+# applied without fuzz on purpose: when a new kernel moves the code, the
+# build stops and the patch gets looked at, instead of landing in the wrong
+# place.
 #
 # The exact linux-lts pin in depends= is deliberate: apk will refuse to
 # upgrade the kernel until this package is rebuilt for the new version,
@@ -11,12 +17,11 @@
 _kflavor=lts
 _kver=7.3.11
 _krel=0
-_patchcommit=ae7c30c78e253a5e2c6af0e9c090f807b825191c
 
 pkgname=bc250-amdgpu-40cu
 pkgver=$_kver
-pkgrel=0
-pkgdesc="amdgpu module with BC-250 40 CU unlock (bc250_cc_write_mode) for linux-$_kflavor"
+pkgrel=1
+pkgdesc="amdgpu module with BC-250 40 CU unlock and WGP masks (bc250_cc_write_mode) for linux-$_kflavor"
 url="https://github.com/duggasco/bc250-40cu-unlock"
 arch="x86_64"
 license="GPL-2.0-only"
@@ -37,7 +42,7 @@ makedepends="
 install="$pkgname.post-install $pkgname.post-upgrade $pkgname.post-deinstall"
 options="!strip !check"
 source="https://cdn.kernel.org/pub/linux/kernel/v${_kver%%.*}.x/linux-$_kver.tar.xz
-	bc250-40cu-amdgpu-$_patchcommit.patch::https://raw.githubusercontent.com/duggasco/bc250-40cu-unlock/$_patchcommit/patch/bc250-40cu-amdgpu.patch
+	bc250-cu.patch
 	bc250-40cu.modprobe.conf
 	"
 builddir="$srcdir/linux-$_kver"
@@ -57,9 +62,12 @@ unpack() {
 
 prepare() {
 	cd "$builddir"
-	patch -p1 -N < "$srcdir/bc250-40cu-amdgpu-$_patchcommit.patch"
-	grep -q bc250_cc_write_mode "$_amdgpu/gfx_v10_0.c" \
-		|| die "40 CU patch did not apply"
+	patch -p1 -N --fuzz=0 < "$srcdir/bc250-cu.patch"
+	# inside the definition, not after the forward declaration
+	sed -n '/^static int gfx_v10_0_get_cu_info/,/^}/p' "$_amdgpu/gfx_v10_0.c" |
+		grep -q '	bc250_cu_setup(adev' || die "the CU patch landed in the wrong place"
+	sed -n '/^static int gfx_v10_0_hw_init/,/^}/p' "$_amdgpu/gfx_v10_0.c" |
+		grep -q '	bc250_cu_check(adev' || die "the CU patch landed in the wrong place"
 	[ -d "$_kdir" ] || die "kernel headers $_kdir missing"
 }
 
@@ -104,6 +112,6 @@ package() {
 
 sha512sums="
 81399888aa696b1010dbd496b0cf661354e56a70798529b4c7e83da28970c4f01703880fef7ae3d41d14154c2a9aded5bb2efaa6be0064b7a330a90ddcd6efd4  linux-7.3.11.tar.xz
-d7f18a47b0e94df2552de27955a1927a1a2590db4ea9eff5551a7c2331dc4ef0b03f2723015c2c842a09aa847a3040351b7e1ecde7cc5ad7045665f0cd4ec7de  bc250-40cu-amdgpu-ae7c30c78e253a5e2c6af0e9c090f807b825191c.patch
+d70626dcac50cad9707f2addfb93dbae2b60e3d85f3d4366b24bbb779e10b7eb8f99ab3c64bf3ff88d33ab2c10556a8f16edbb5ab9a69381ecc54ae5ccde36ba  bc250-cu.patch
 3da45ffad2fa6e20d5bee5abe878cdb4aad19bb431b2332cd486a21e9730c5240e7b98697d1b622aff16533dd833a0dd46fea5cfbe02cd823f3d19a2d85c673f  bc250-40cu.modprobe.conf
 "

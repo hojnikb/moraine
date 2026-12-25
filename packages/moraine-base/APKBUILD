@@ -2,7 +2,7 @@
 # disk layout (data partition, second system slot), A/B system updates
 # (moraine-update), UKI generation + kernel hook, module blacklist, status tool.
 pkgname=moraine-base
-pkgver=2.2
+pkgver=2.3
 pkgrel=0
 pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
 url="https://github.com/hojnikb/moraine"
@@ -44,9 +44,13 @@ source="
 	udhcpc-hook
 	moraine-mkuki
 	moraine-status
+	moraine-gpulog
+	moraine-gpulog.initd
+	moraine-gpu-report
 	llama-load-progress
 	llama-server.initd
 	llama-run
+	llama-autostart
 	llm-ready
 	moraine-llama-cancel
 	50-moraine-uki.hook
@@ -75,10 +79,14 @@ package() {
 	install -Dm755 "$srcdir"/udhcpc-hook "$pkgdir"/etc/udhcpc/post-renew/moraine-issue
 	install -Dm755 "$srcdir"/moraine-mkuki "$pkgdir"/usr/sbin/moraine-mkuki
 	install -Dm755 "$srcdir"/moraine-status "$pkgdir"/usr/bin/moraine-status
+	install -Dm755 "$srcdir"/moraine-gpulog "$pkgdir"/usr/sbin/moraine-gpulog
+	install -Dm755 "$srcdir"/moraine-gpulog.initd "$pkgdir"/etc/init.d/moraine-gpulog
+	install -Dm755 "$srcdir"/moraine-gpu-report "$pkgdir"/usr/sbin/moraine-gpu-report
 	install -Dm755 "$srcdir"/llama-load-progress "$pkgdir"/usr/libexec/moraine/llama-load-progress
 	install -Dm755 "$srcdir"/llama-server.initd "$pkgdir"/etc/init.d/llama-server
 	install -Dm755 "$srcdir"/llm-ready "$pkgdir"/usr/libexec/moraine/llm-ready
 	install -Dm755 "$srcdir"/llama-run "$pkgdir"/usr/libexec/moraine/llama-run
+	install -Dm755 "$srcdir"/llama-autostart "$pkgdir"/usr/libexec/moraine/llama-autostart
 	install -Dm755 "$srcdir"/moraine-llama-cancel "$pkgdir"/usr/sbin/moraine-llama-cancel
 	install -Dm755 "$srcdir"/50-moraine-uki.hook "$pkgdir"/etc/kernel-hooks.d/50-moraine-uki.hook
 	install -Dm644 "$srcdir"/moraine-blacklist.conf "$pkgdir"/etc/modprobe.d/moraine-blacklist.conf

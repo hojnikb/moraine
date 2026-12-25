@@ -201,10 +201,14 @@ if [ "$REQUEST_METHOD" = GET ]; then
 		done
 		echo ']'
 		exit 0 ;;
+	gpureport)
+		printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
+		moraine-gpu-report 2>&1
+		exit 0 ;;
 	job)
-		# output of a background tool run (bench / speedtest)
+		# output of a background tool run (bench / speedtest / gputest)
 		j=$(field "$QUERY_STRING" name)
-		case $j in bench|speedtest) ;; *) reply "400 Bad Request" "bad job" ;; esac
+		case $j in bench|speedtest|gputest) ;; *) reply "400 Bad Request" "bad job" ;; esac
 		printf 'HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\n\r\n'
 		if [ -f "/run/moraine/$j.pid" ] && kill -0 "$(cat "/run/moraine/$j.pid")" 2>/dev/null; then echo "[running]"; else echo "[done]"; fi
 		cat "/run/moraine/$j.txt" 2>/dev/null
@@ -229,7 +233,7 @@ render_hardware() {
 <p class="hint">Running now: $(dmesg 2>/dev/null | grep -o 'active_cu_number [0-9]*' | tail -n1 | awk '{print $2}') CUs, loaded mode $(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null). Changes apply after a reboot.</p>
 $( [ -n "$fmap" ] && printf '<pre>Factory layout (this boot):\n%s</pre>' "$(printf '%s' "$fmap" | esc)")
 <details$( [ "$mask" != ",," ] && echo ' open')><summary>Disable individual WGPs (boards whose unlocked units are unstable)</summary>
-<p class="hint">Tick WGPs to DISABLE (1 WGP = 2 CUs). WGP 0-2 are stock, 3-4 are unlocked by 40 CU mode.</p><table><tr><th></th>
+<p class="hint">Tick WGPs to DISABLE (1 WGP = 2 CUs). Marked ones are unlocked by 40 CU mode, the rest came enabled. To find a bad one: disable one, reboot, run the GPU test, go on to the next. Uneven arrays cost speed: on one board 38 CUs ran at 90&nbsp;%, 36 and 32 at 85&nbsp;% of 40.</p><table><tr><th></th>
 EOT
 	w=0; while [ $w -lt 5 ]; do printf '<th>WGP %s</th>' "$w"; w=$((w + 1)); done; echo '</tr>'
 	for se in 0 1; do for sh in 0 1; do
@@ -237,7 +241,7 @@ EOT
 		w=0; while [ $w -lt 5 ]; do
 			tag="$se.$sh.$w"
 			case $mask in *",$tag,"*) c=' checked' ;; *) c= ;; esac
-			printf '<td><input type="checkbox" name="wgp" value="%s"%s></td>' "$tag" "$c"
+			printf '<td><input type="checkbox" name="wgp" value="%s"%s>%s</td>' "$tag" "$c" "$(wgp_stock $se $sh $w || echo ' <span class="hint">unlocked</span>')"
 			w=$((w + 1))
 		done
 		echo '</tr>'
@@ -246,9 +250,15 @@ EOT
 </table></details>
 <div class="row"><button class="p">Save (reboot to apply)</button></div></form></section>
 
+<section class="card wide"><h2>GPU test and report</h2>
+<p class="hint">The test runs every active compute unit at full load and compares each result with the CPU&#39;s. A weak unit or too little voltage gives wrong numbers long before anything crashes. The LLM server is stopped while it runs. The report lists errors, heat and anything odd, also from before the last crash; it holds no names, addresses or prompts, so it can go into a bug report as it is.</p>
+<div class="row"><form class="i" method="post" action="$SELF"><input type="hidden" name="action" value="gputest"><select name="secs" style="width:auto"><option value="120">2 minutes</option><option value="600">10 minutes</option><option value="3600">1 hour</option></select> <button>Test the GPU</button></form>
+<a class="btn" href="$SELF?api=gpureport" target="_blank">Open the report</a></div>
+<pre id="job_gputest">$(cat /run/moraine/gputest.txt 2>/dev/null | esc)</pre></section>
+
 <section class="card wide"><h2>Clocks and voltage</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="sys-gov">
-<p class="hint">Voltage/frequency points; the governor interpolates between them. A single point means a fixed clock, like the stock board. Voltage must not drop as frequency rises; above 1000 mV is risky.</p>
+<p class="hint">Voltage/frequency points; the governor interpolates between them. A single point is a fixed clock that only drops when it gets too hot. Voltage must not drop as frequency rises; above 1000 mV is risky.</p>
 <table><tr><th>Frequency (MHz)</th><th>Voltage (mV)</th></tr>
 EOT
 	pts=$(gov_points)
@@ -309,7 +319,7 @@ async function poll(j) {
 		if (run) setTimeout(() => poll(j), 2000);
 	} catch (e) {}
 }
-poll('bench'); poll('speedtest');
+poll('bench'); poll('speedtest'); poll('gputest');
 </script></body></html>
 EOT
 	exit 0
@@ -1465,6 +1475,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		else
 			rm -f "$MASK_CONF"
 		fi
+		moraine-gpulog note "settings: CU mode $m, masked WGPs ${list:-none} from the next boot"
 		redirect "Saved: $( [ "$m" = 3 ] && echo '40 CU mode' || echo 'stock 24 CU')$( [ -n "$list" ] && echo ", disabled WGPs $list"). Reboot to apply" hardware ;;
 	sys-gov)
 		pts=$TMP/pts; : > "$pts"
@@ -1528,11 +1539,13 @@ if [ "$REQUEST_METHOD" = POST ]; then
 			redirect "Password changed for SSH, console and this page. Your browser will ask for it again" system
 		fi
 		redirect "Changing the password failed" system ;;
-	bench|speedtest)
+	bench|speedtest|gputest)
 		if [ -f "/run/moraine/$action.pid" ] && kill -0 "$(cat "/run/moraine/$action.pid")" 2>/dev/null; then
 			redirect "$action is already running" hardware
 		fi
-		( "$MS" cli "$action" > "/run/moraine/$action.txt" 2>&1 </dev/null & echo $! > "/run/moraine/$action.pid" )
+		secs=$(field "$body" secs); case $secs in 120|600|3600) ;; *) secs=120 ;; esac
+		( "$MS" cli "$action" "$secs" > "/run/moraine/$action.txt" 2>&1 </dev/null & echo $! > "/run/moraine/$action.pid" )
+		[ "$action" = gputest ] && redirect "GPU test started ($((secs / 60)) minutes; the server is stopped meanwhile)" hardware
 		redirect "$( [ "$action" = bench ] && echo 'Benchmark started (1-3 minutes; the server is stopped meanwhile)' || echo 'Drive speed test started')" hardware ;;
 	update-check)
 		"$UPD" check >/dev/null 2>&1

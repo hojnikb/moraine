@@ -1,0 +1,39 @@
+--- a/src/gpu.rs	2026-12-25 12:53:06.601793975 +0100
++++ c/src/gpu.rs	2026-12-25 12:53:06.617961708 +0100
+@@ -271,6 +271,8 @@
+ }
+ struct SmuFreqStrategy {
+     smu: Bc250Smu,
++    // the clock we forced last; None: the SMU still picks clock and voltage
++    forced: Option<u32>,
+ }
+ 
+ impl SmuFreqStrategy {
+@@ -281,14 +283,24 @@
+         smu.set_gpu_max_temperature(80)?;
+         smu.unforce_gfx_freq()?;
+         smu.unforce_gfx_vid()?;
+-        Ok(Self { smu })
++        Ok(Self { smu, forced: None })
+     }
+ }
+ 
+ impl FreqStrategy for SmuFreqStrategy {
+     fn change_freq(&mut self, freq: u32, vol: u32) -> Result<()> {
+-        self.smu.force_gfx_vid(vol)?;
+-        self.smu.force_gfx_freq(freq)?;
++        // Never leave a high clock on a low voltage, not even for the moment
++        // between the two messages: going up, raise the voltage first; going
++        // down, or taking over from the SMU's own choice, lower the clock
++        // first.
++        if self.forced.is_some_and(|f| freq > f) {
++            self.smu.force_gfx_vid(vol)?;
++            self.smu.force_gfx_freq(freq)?;
++        } else {
++            self.smu.force_gfx_freq(freq)?;
++            self.smu.force_gfx_vid(vol)?;
++        }
++        self.forced = Some(freq);
+         debug!("SMU set frequency to {} MHz with voltage {} mV", freq, vol);
+         Ok(())
+     }

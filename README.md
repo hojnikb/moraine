@@ -16,7 +16,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.9.2, early and experimental. It boots, it loads models, it answers
+> **Status:** version 0.9.4, early and experimental. It boots, it loads models, it answers
 > questions. Occasionally it answers them *correctly*. Rough edges are
 > included free of charge. [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are very welcome;
 > complaints about the jokes will be read aloud to the board, which has
@@ -253,6 +253,42 @@ bookshelf. Give it a proper PSU and a fan that means business.
 `http://<box>:8081/` is the admin page (same login). `moraine-status` shows
 memory, GPU state, storage link speed and server health on one screen, for when you want to know what it's doing without asking it
 and getting a 400-word answer.
+
+## What's new in 0.9.4
+
+- **"Start at boot: off" stays off.** Activating a profile, finishing the
+  wizard or a settings file on the boot partition each switched the
+  automatic start back on without saying so. It is a setting of its own now
+  and only you change it. The very first profile still turns it on. With it
+  off, the console asks before it loads a model you just saved.
+- **40 CU mode, taken apart and put back together.** Some boards were
+  unstable with all units on under Moraine but not elsewhere. The unlock
+  patch did fit the new kernel, but what surrounds it had gaps:
+  - *No heat limit.* The shipped clock setting has one voltage point, and
+    the governor can't go below the lowest point. The 85 °C limit was in the
+    file and could never act. There is always room to throttle now, for
+    existing settings too, without editing them.
+  - *Masked units were not fully off.* Disabling a WGP told the driver, but
+    not the part that hands out work. Now both agree, and boards whose
+    factory-disabled units aren't the usual ones are labelled correctly.
+  - *Address translation.* The driver has a step for related chips that
+    leaves switched-off units out of cache and TLB invalidation; nothing
+    checked whether the BC-250's firmware had done the same to the units the
+    unlock turns on. Moraine now checks, corrects it if so, and logs it.
+  - Clock and voltage change in the safe order: never a high clock on a low
+    voltage, not even for an instant.
+- **A GPU log that survives a crash.** GPU errors, overheating, setting
+  changes, and the last temperature, power and clock before a freeze.
+  `moraine-gpu-report` (also in both menus) turns it into one page that says
+  what stands out, with nothing private in it: put it in your bug report.
+- **A GPU test that checks the answers.** `moraine-gputest` runs every active
+  unit at full load and compares the results with the CPU's. A weak unit or
+  too little voltage shows up as wrong numbers before anything crashes.
+- **Fresh upstream bits.** llama.cpp b13710, PreonStar `0811799` (chat
+  templates that come with BCQ models). Kernel, Mesa, llama.cpp-bc250,
+  QuarkStar, llama-swap and the governor had nothing newer that matters.
+
+(There is no 0.9.3.)
 
 ## What's new in 0.9.2
 
@@ -781,16 +817,16 @@ take.
 | Component | Version / source |
 |---|---|
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
-| Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with the [BC-250 40 CU unlock patch](https://github.com/duggasco/bc250-40cu-unlock) |
+| Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with Moraine's rebase of the [BC-250 40 CU unlock](https://github.com/duggasco/bc250-40cu-unlock) (WGP masks, checks and logging added) |
 | GPU driver | Mesa 26.3.3 (mainline), RADV only, built without LLVM |
-| Inference | [llama.cpp](https://github.com/ggml-org/llama.cpp) b13687 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
+| Inference | [llama.cpp](https://github.com/ggml-org/llama.cpp) b13710 (mainline), Vulkan backend, statically linked `llama-server` / `llama-bench` |
 | For big MoE models | [llama.cpp-bc250](https://github.com/hojnikb/llama.cpp-bc250) rev 42 (llama.cpp b13666 + BC-250 patches: NVMe mode, fused Inkling ops), optional engine, `llama-server-bc250` / `llama-bench-bc250` |
 | Second engine | [QuarkStar](https://github.com/Ninnix/q36) (commit `994b292`), Vulkan, `q36-server` / `q36-bench`, for Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini |
-| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `174d477`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini (GGUF and BCQ) |
+| Third engine | [PreonStar](https://github.com/Trecto34/PreonStar) (commit `0811799`, AGPL-3.0-only), Vulkan, `p36-server` / `p36-bench`, for Qwen3.6-35B-A3B (and finetunes), Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini (GGUF and BCQ) |
 | Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v286 (upstream release binary), for swap mode |
 | Updates | `moraine-update`: A/B system slots, releases from this repository |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
-| GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch (commit `34cea69`), fixed at the stock 1500 MHz |
+| GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch (commit `34cea69`), fixed at the stock 1500 MHz, slower only when too hot |
 | Monitoring | [amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top) (from Alpine edge/testing) |
 | Firmware | `linux-firmware-amdgpu`, `linux-firmware-rtl_nic`, and absolutely nothing else |
 
@@ -881,11 +917,12 @@ packages/
   moraine-base/                 GTT sizing, first-boot disk layout, boot-partition import,
                                 llama-server service, load progress, UKI tooling, status,
                                 moraine-update (A/B system updates), moraine-drives
-                                (other disks)
+                                (other disks), GPU log and report
   moraine-setup/                menu-driven setup tool, downloader, model search,
                                 GGUF metadata reader, vocabulary pruner
   moraine-admin/                web admin page (busybox httpd CGI, ui.css with the themes)
   bc250-amdgpu-40cu/            patched amdgpu.ko, pinned to the linux-lts version
+  moraine-gputest/              GPU correctness test (Vulkan compute)
   quarkstar/, preonstar/        the two small engines
   llama-cpp-vulkan/             llama.cpp (mainline), the default engine
   llama-cpp-bc250/              llama.cpp-bc250 (upstream llama.cpp + the fork's patches)
@@ -973,6 +1010,8 @@ Moraine is mostly other people's excellent work, arranged with enthusiasm:
 - [filippor/cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), the SMU-based GPU governor
 - [duggasco/bc250-40cu-unlock](https://github.com/duggasco/bc250-40cu-unlock), the 40 CU `amdgpu` patch
 - [WinnieLV/bc250-cu-live-manager](https://github.com/WinnieLV/bc250-cu-live-manager), the live CU/WGP routing research
+- [MastaG/linux-cachyos-bc250](https://github.com/MastaG/linux-cachyos-bc250) and ForceConstant, WGP masks in all three registers
+- [GonzaloLombardi/bc250-hub](https://github.com/GonzaloLombardi/bc250-hub), measurements of masking and undervolting
 - [Umio-Yasuno/amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top)
 - The BC-250 community documentation, e.g.
   [mothenjoyer69/bc250-documentation](https://github.com/mothenjoyer69/bc250-documentation)

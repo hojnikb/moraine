@@ -25,7 +25,7 @@ say() { [ -n "$quiet" ] || echo "$*"; }
 
 mkdir -p "$RUN"
 if [ -n "$disable" ]; then
-	rc-update del llama-server default >/dev/null 2>&1
+	/usr/libexec/moraine/llama-autostart off
 	say "llama-server will not start at boot."
 fi
 

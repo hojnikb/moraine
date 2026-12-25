@@ -15,15 +15,15 @@
 #
 # Bumping: set _tag and _commit, the Shaderc commits to that release's
 # sources.json, and reset sha512sums.
-_tag=b13687
-_commit=0e0a8c2e4f414ba22a5ce609c2d89dd62c0e7976
+_tag=b13710
+_commit=5090ef2882aa8c665218b633b840ef48afd186c0
 _shaderc=b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc
 _glslang=e1b562a8bed273a02f30b59b66a5d499793cede5
 _spirvtools=ef96ed763b43b59b33b31b362f09a02b729fa1c9
 _spirvheaders=04fd3caa1e8267e4d95c806cad901181728e1006
 
 pkgname=llama-cpp-vulkan
-pkgver=0.0.13687   # ${_tag#b}
+pkgver=0.0.13710   # ${_tag#b}
 pkgrel=0
 pkgdesc="llama.cpp server (Vulkan) for the BC-250 inference appliance"
 url="https://github.com/ggml-org/llama.cpp"

@@ -1,7 +1,7 @@
 # Moraine admin web page: status, profiles, start/stop, mode, reboot.
 # busybox httpd + shell CGI; idles at a few hundred KB of RAM.
 pkgname=moraine-admin
-pkgver=2.1
+pkgver=2.2
 pkgrel=0
 pkgdesc="Moraine admin web page (busybox httpd + CGI)"
 url="https://github.com/hojnikb/moraine"

@@ -1,0 +1,83 @@
+#!/bin/sh
+# moraine-gpu-report: everything about the GPU's settings, state and history
+# on one page, for finding out why a board is unstable, or for pasting into
+# an issue. Holds no names, addresses, keys or prompts.
+
+GOV=/etc/cyan-skillfish-governor-smu/config.toml
+EFF=/run/moraine/governor.toml
+DEV=; for d in /sys/class/drm/renderD*/device; do [ "$(cat "$d/device" 2>/dev/null)" = 0x13fe ] && DEV=$d; done
+LOG=$(moraine-gpulog path)
+D=$(mktemp); trap 'rm -f "$D"' EXIT
+dmesg > "$D" 2>/dev/null
+
+points() {   # file -> "MHz mV" lines
+	awk '/^\[/ { p = ($0 ~ /^\[\[safe-points/) } { gsub(/#.*|[ \t_]/, "") }
+		p && /^frequency=/ { sub(/.*=/, ""); f = $0 } p && /^voltage=/ { sub(/.*=/, ""); print f, $0 }' "$1" 2>/dev/null | sort -n
+}
+key() { awk -v s="[$1]" -v k="$2" '/^\[/ { i = ($0 == s) } { gsub(/#.*|[ \t_]/, "") } i && $0 ~ "^" k "=" { sub(/.*=/, ""); print; exit }' "$GOV" 2>/dev/null; }
+row() { printf '%-16s %s\n' "$1" "$2"; }
+val() { cat "$1" 2>/dev/null || echo '?'; }
+
+mode=$(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null)
+conf=$(sed -n 's/^options amdgpu .*bc250_cc_write_mode=\([0-9]*\).*/\1/p' /etc/modprobe.d/bc250-40cu.conf 2>/dev/null | tail -n1)
+mask=$(sed -n 's/^options amdgpu .*disable_cu=\([0-9.,]*\).*/\1/p' /etc/modprobe.d/bc250-disable-cu.conf 2>/dev/null | tail -n1)
+cus=$(sed -n 's/.*active_cu_number \([0-9]*\).*/\1/p' "$D" | tail -n1)
+max=$(key frequency-range max); thr=$(key temperature throttling)
+topmv=$(points "$GOV" | awk -v m="${max:-9999}" '$1 <= m { v = $2 } END { print v }')
+
+echo "Moraine GPU report, $(date '+%Y-%m-%d %H:%M')"
+echo
+row "Moraine" "$(sed -n 's/^VERSION_ID=//p' /etc/os-release), kernel $(uname -r), up $(awk '{ printf "%dh%02dm", $1 / 3600, $1 % 3600 / 60 }' /proc/uptime)"
+row "Board" "$(val /sys/class/dmi/id/board_name), BIOS $(val /sys/class/dmi/id/bios_version) ($(val /sys/class/dmi/id/bios_date))"
+row "Graphics BIOS" "$( [ -n "$DEV" ] && val "$DEV/vbios_version" || echo "no BC-250 GPU found")"
+row "Compute units" "${cus:-?} running; mode ${mode:-none, this is not the patched amdgpu} (set for next boot: ${conf:-0}); masked: ${mask:-none}"
+row "Clock range" "$(key frequency-range min) to ${max:-?} MHz, throttles at ${thr:-never} C"
+row "Voltage points" "$(points "$GOV" | awk '{ printf "%s MHz/%s mV  ", $1, $2 }')"
+low=$(points "$GOV" | awk 'NR == 1 { print $1 }')
+extra=$(points "$EFF" | awk -v l="${low:-0}" '$1 < l { printf "%s MHz/%s mV  ", $1, $2 }')
+[ -n "$extra" ] && row "" "added below that, only for throttling: $extra"
+row "Governor" "$(pidof cyan-skillfish-governor-smu >/dev/null && echo running || echo "NOT RUNNING")"
+for h in /sys/class/hwmon/hwmon*; do
+	[ "$(cat "$h/name" 2>/dev/null)" = amdgpu ] || continue
+	row "Right now" "$(($(cat "$h/temp1_input") / 1000)) C, $(($(cat "$h/power1_average" "$h/power1_input" 2>/dev/null | head -n1) / 1000000)) W, $(($(cat "$h/freq1_input") / 1000000)) MHz, $(val "$h/in0_input") mV, $(val "$h/device/gpu_busy_percent") % busy"
+done
+
+echo
+echo "WHAT STANDS OUT"
+n=0
+hint() { n=$((n + 1)); echo "- $*"; }
+all=$(moraine-gpulog show 5000)
+cnt() { printf '%s\n' "$all" | grep -cE "$1"; }
+[ -z "$mode" ] && hint "The stock amdgpu driver is loaded, not Moraine's: CU settings have no effect."
+[ -n "$mode" ] && [ "$mode" != "${conf:-0}" ] && hint "The CU setting was changed and needs a reboot."
+want=$( [ "$mode" = 3 ] && echo 40 || echo 24)
+[ -n "$mask" ] && want=$((want - 2 * $(printf '%s' "$mask" | tr ',' '\n' | grep -c .)))
+[ "$mode" = 3 ] && [ -n "$cus" ] && [ "$cus" != "$want" ] && hint "$cus compute units are running where $want were asked for."
+grep -q 'bc250-cu-check.*MISMATCH' "$D" && hint "The GPU didn't take the CU layout (MISMATCH below). Please report this."
+grep -qE 'bc250-cu-check: .*INVREQ_DISABLE=0x([0-9a-f]*)->|GCRD' "$D" &&
+	sed -n 's/.*bc250-cu-check: .*INVREQ_DISABLE=\(0x[0-9a-f]*\)->\(0x[0-9a-f]*\) GCRD_DISABLE=\(0x[0-9a-f]*\)->\(0x[0-9a-f]*\).*/\1 \2 \3 \4/p' "$D" |
+	awk '$1 != $2 || $3 != $4 { c = 1 } END { exit !c }' &&
+	hint "Unlocked units had been left out of TLB or cache invalidation by the firmware; Moraine corrected that (values below)."
+pidof cyan-skillfish-governor-smu >/dev/null || hint "The clock governor isn't running: no temperature limit. See /var/log/cyan-skillfish-governor-smu.log."
+[ -z "$thr" ] && hint "No throttling temperature is set."
+if [ -n "$max" ] && [ -n "$topmv" ]; then
+	need=$(awk -v f="$max" 'BEGIN { n = split("500 700 1000 800 1175 850 1500 900 1600 910 1700 920 1850 930 2000 960 2050 980 2100 1000 2150 1035 2200 1050 2300 1110 2400 1150", p, " ")
+		for (i = 1; i < n - 1; i += 2) if (f >= p[i] && f <= p[i + 2]) { print int(p[i + 1] + (p[i + 3] - p[i + 1]) * (f - p[i]) / (p[i + 2] - p[i])); exit } }')
+	[ -n "$need" ] && [ "$topmv" -lt "$need" ] && hint "$max MHz runs at $topmv mV; the governor project's curve has $need mV there. More compute units need more voltage, not less: try that first."
+fi
+c=$(cnt 'last run ended without a shutdown'); [ "$c" -gt 0 ] && hint "$c time(s) the board stopped without shutting down. Last reading before the latest: $(printf '%s\n' "$all" | sed -n 's/.*last reading: //p' | tail -n1)"
+c=$(cnt 'ring .*timeout|timed out'); [ "$c" -gt 0 ] && hint "$c GPU timeout(s): the GPU stopped answering. Typical for too little voltage$( [ "$mode" = 3 ] && echo " or a bad unlocked unit")."
+c=$(cnt 'page fault|PROTECTION_FAULT'); [ "$c" -gt 0 ] && hint "$c GPU page fault message(s)."
+c=$(cnt 'GPU test: .* wrong'); [ "$c" -gt 0 ] && hint "$c GPU test(s) found wrong results. Latest: $(printf '%s\n' "$all" | grep 'GPU test: .* wrong' | tail -n1)"
+c=$(cnt ' hot: '); [ "$c" -gt 0 ] && hint "$c time(s) at 90 C or more; highest: $(printf '%s\n' "$all" | sed -n 's/.*the peak was \([0-9]*\) C.*/\1/p; s/.* hot: \([0-9]*\) C.*/\1/p' | sort -n | tail -n1) C."
+[ "$n" = 0 ] && echo "- Nothing. If the board still misbehaves, run the GPU test (moraine-gputest) with the same settings."
+
+echo
+echo "COMPUTE UNIT SETUP (this boot)"
+grep -E 'bc250-|active_cu_number|Disabling CU' "$D" | sed 's/^\[ *\([0-9.]*\)\] //; s/amdgpu [0-9a-f:.]*: //' || echo "(no messages)"
+echo
+echo "GPU LOG ($LOG)"
+moraine-gpulog show "${1:-120}"
+echo
+echo "GOVERNOR LOG"
+tail -n 15 /var/log/cyan-skillfish-governor-smu.log 2>/dev/null

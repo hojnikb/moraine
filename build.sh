@@ -20,7 +20,7 @@ OUT=$WORK/out
 
 # Build order matters: nothing depends on another local package at build
 # time, but keep the cheap ones first so failures show up early.
-PKG_ORDER="moraine-base cyan-skillfish-governor-smu mesa-radv-minimal llama-cpp-vulkan llama-cpp-bc250 quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-setup moraine-admin"
+PKG_ORDER="moraine-base cyan-skillfish-governor-smu mesa-radv-minimal llama-cpp-vulkan llama-cpp-bc250 quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-gputest moraine-setup moraine-admin"
 
 TARGET_PKGS="
 	alpine-baselayout alpine-keys alpine-release apk-tools musl-utils
@@ -28,7 +28,7 @@ TARGET_PKGS="
 	linux-lts linux-firmware-amdgpu linux-firmware-rtl_nic
 	e2fsprogs dropbear dropbear-openrc ca-certificates-bundle efibootmgr jq
 	moraine-base cyan-skillfish-governor-smu mesa-radv-minimal
-	llama-cpp-vulkan llama-cpp-bc250 quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-setup moraine-admin
+	llama-cpp-vulkan llama-cpp-bc250 quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-gputest moraine-setup moraine-admin
 	amdgpu_top@testing nano
 	$EXTRA_PACKAGES
 "
@@ -297,7 +297,7 @@ enable_services() {
 	add sysinit  devfs dmesg moraine-gtt mdev hwdrivers
 	add boot     modules sysctl hostname bootmisc syslog root fsck localmount \
 	             seedrng networking moraine-diskid moraine-growroot moraine-data moraine-espimport
-	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-admin moraine-issue moraine-automount moraine-update-boot
+	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-gpulog moraine-admin moraine-issue moraine-automount moraine-update-boot
 	# llama-server only starts at boot once a model is configured
 	# (moraine-setup enables it when you save a model).
 	[ -n "$LLAMA_MODEL" ] && add default llama-server

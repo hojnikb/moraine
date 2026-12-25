@@ -3,7 +3,7 @@ _commit=34cea69cdf617d1ad05edc71c4c61df501a13c8e
 
 pkgname=cyan-skillfish-governor-smu
 pkgver=0.4.0_git20261104
-pkgrel=0
+pkgrel=1
 pkgdesc="Adaptive GPU governor for AMD Cyan Skillfish (BC-250) using the SMU mailbox"
 url="https://github.com/filippor/cyan-skillfish-governor/tree/smu"
 arch="x86_64"
@@ -16,6 +16,8 @@ source="$pkgname-$_commit.tar.gz::https://github.com/filippor/cyan-skillfish-gov
 	$pkgname.run
 	config.toml
 	start-at-configured-max.patch
+	log-throttling.patch
+	safe-clock-voltage-order.patch
 	"
 builddir="$srcdir/cyan-skillfish-governor-$_commit"
 

@@ -1,0 +1,142 @@
+#!/bin/sh
+# moraine-gpulog: a log of what the GPU went through, that survives a hang.
+#
+#   moraine-gpulog run        the service: follows the kernel log and the
+#                             sensors (moraine-gpulog in OpenRC)
+#   moraine-gpulog note TEXT  add a line (settings changed, test results)
+#   moraine-gpulog show [N]   the last N lines (default 200)
+#   moraine-gpulog path       where the log is
+#
+# Kept small on purpose: a line per event, not per second. Sensor readings
+# stay in memory; the last two minutes of them are written only when the
+# kernel reports a GPU problem. The newest reading is also kept in a file
+# (every 30 s under load), so that after a hard freeze the next boot can say
+# how hot the board was.
+
+if grep -qs ' /data ' /proc/mounts; then DIR=/data/log; else DIR=/var/log; fi
+LOG=$DIR/moraine-gpu.log
+LAST=$DIR/moraine-gpu.last       # newest reading; exists while we run
+MAX=524288                       # bytes, then the log moves to .old
+
+now() { date '+%Y-%m-%d %H:%M:%S'; }
+say() { echo "$(now) $*" >> "$LOG"; }
+
+rotate() {
+	local s
+	s=$(stat -c %s "$LOG" 2>/dev/null) || return 0
+	[ "$s" -gt "$MAX" ] && mv "$LOG" "$LOG.old"
+	return 0
+}
+
+sensors() {   # find the amdgpu hwmon files once
+	local d n
+	HW= BUSY=
+	for d in /sys/class/hwmon/hwmon*; do
+		read -r n < "$d/name" 2>/dev/null || continue
+		[ "$n" = amdgpu ] && HW=$d && BUSY=$d/device/gpu_busy_percent
+	done
+	[ -n "$HW" ]
+}
+
+# Sets T (C), P (W), F (MHz), V (mV), B (%); uses no other program, it runs
+# every five seconds.
+reading() {
+	T= P= F= V= B=
+	[ -n "$HW" ] || return 1
+	read -r T < "$HW/temp1_input" || return 1
+	{ read -r P < "$HW/power1_average" || read -r P < "$HW/power1_input"; } 
+	read -r F < "$HW/freq1_input"
+	read -r V < "$HW/in0_input"
+	read -r B < "$BUSY"
+	T=$((T / 1000)); P=$((${P:-0} / 1000000)); F=$((${F:-0} / 1000000))
+} 2>/dev/null
+
+describe() {   # the settings that matter, one line each
+	local v m k
+	v=$(sed -n 's/^VERSION_ID=//p' /etc/os-release)
+	m=$(cat /sys/module/amdgpu/parameters/bc250_cc_write_mode 2>/dev/null)
+	k=$(sed -n 's/^options amdgpu .*disable_cu=\([0-9.,]*\).*/\1/p' /etc/modprobe.d/bc250-disable-cu.conf 2>/dev/null | tail -n1)
+	say "=== boot: Moraine $v, kernel $(uname -r), CU mode ${m:-none (stock amdgpu)}, masked WGPs ${k:-none}"
+	say "clock: $(awk '
+		/^\[/ { s = $0 } { gsub(/#.*|[ \t]/, "") }
+		s ~ /safe-points/ && /^frequency=/ { sub(/.*=/, ""); f = $0 }
+		s ~ /safe-points/ && /^voltage=/ { sub(/.*=/, ""); printf "%s MHz/%s mV ", f, $0 }
+		s ~ /frequency-range/ && /^(min|max)=/ { r = r $0 " " }
+		s ~ /temperature/ && /^throttling=/ { t = $0 }
+		END { printf "(%s%s)", r, t }' /etc/cyan-skillfish-governor-smu/config.toml 2>/dev/null)"
+}
+
+run() {
+	local line rec seq lastseq msg up ring= rn=0 t=0 tl=0 dumped=-100 lines=0 hot= kpid
+	mkdir -p "$DIR" /run/moraine
+	rotate
+	if [ -s "$LAST" ]; then
+		say "!!! the last run ended without a shutdown (freeze, crash or power cut); last reading: $(cat "$LAST")"
+	fi
+	echo "none yet" > "$LAST"
+	describe
+	sensors || say "no amdgpu sensors: is the GPU driver loaded?"
+
+	# started again in the same boot: carry on after what was logged
+	read -r lastseq < /run/moraine/gpulog.seq 2>/dev/null || lastseq=-1
+
+	rm -f /run/moraine/kmsg; mkfifo -m 600 /run/moraine/kmsg
+	# cat stops when the kernel overwrites unread records; start again, the
+	# sequence numbers tell what was seen
+	( trap 'kill $c 2>/dev/null; exit 0' TERM
+	  while :; do cat /dev/kmsg 2>/dev/null & c=$!; wait $c; sleep 1; done ) > /run/moraine/kmsg &
+	kpid=$!
+	exec 3< /run/moraine/kmsg
+	trap 'kill $kpid 2>/dev/null; echo "$lastseq" > /run/moraine/gpulog.seq; say "=== stopped"; rm -f "$LAST"; exit 0' TERM INT
+
+	while :; do
+		if IFS= read -r -t 5 line <&3; then
+			# "prio,seq,usec,flags;message"; continuation lines start with a space
+			case $line in ' '*|*[!\ -~]*) continue ;; *,*\;*) ;; *) continue ;; esac
+			rec=${line%%;*}; msg=${line#*;}
+			seq=${rec#*,}; seq=${seq%%,*}
+			[ "$seq" -gt "$lastseq" ] 2>/dev/null || continue
+			lastseq=$seq
+			case $msg in
+			*bc250-*|*active_cu_number*|*"Disabling CU"*) say "kernel: $msg" ;;
+			*"module verification failed"*) ;;       # ours isn't signed; harmless
+			*[Aa]mdgpu*rror*|*[Aa]mdgpu*ERROR*|*[Aa]mdgpu*timeout*|*[Aa]mdgpu*[\ _:]fault*|*[Aa]mdgpu*FAULT*|*[Aa]mdgpu*reset*|*[Aa]mdgpu*ailed*|\
+			*[Aa]mdgpu*wedged*|*"*ERROR*"*|*"VM_L2_PROTECTION_FAULT"*|*"soft lockup"*|*"hard LOCKUP"*|\
+			*"blocked for more than"*|*"rcu"*"stall"*|*"Machine Check"*|*"mce: "*rror*|*"BUG: "*|*Oops*|*"Out of memory"*|*"general protection"*)
+				lines=$((lines + 1))
+				[ "$lines" -eq 301 ] && say "(more kernel errors, not logged until the next boot)"
+				[ "$lines" -gt 300 ] && continue
+				say "kernel: $msg"
+				read -r up _ < /proc/uptime; up=${up%.*}
+				if [ $((up - dumped)) -ge 60 ] && [ -n "$ring" ]; then
+					say "readings before that, oldest first (s ago/C/W/MHz/mV/busy%):$(
+						for r in $ring; do printf ' %s/%s' $((up - ${r%%/*})) "${r#*/}"; done)"
+					dumped=$up
+				fi ;;
+			esac
+		fi
+		read -r up _ < /proc/uptime; up=${up%.*}
+		[ $((up - t)) -ge 5 ] || continue
+		t=$up
+		if ! reading; then sensors; continue; fi
+		ring="$ring $up/$T/$P/$F/$V/$B"; rn=$((rn + 1))
+		[ "$rn" -gt 24 ] && { ring=${ring# }; ring=" ${ring#* }"; rn=24; }
+		if [ $((up - tl)) -ge 30 ] && { [ "${B:-0}" -gt 5 ] || [ "$tl" = 0 ] || [ $((up - tl)) -ge 900 ]; }; then
+			tl=$up
+			echo "$(now) $T C, $P W, $F MHz, $V mV, ${B:-?} % busy" > "$LAST"
+		fi
+		if [ -z "$hot" ] && [ "$T" -ge 90 ]; then hot=$T; say "hot: $T C at $P W, $F MHz"; fi
+		if [ -n "$hot" ]; then
+			[ "$T" -gt "$hot" ] && hot=$T
+			[ "$T" -lt 80 ] && { say "cooled down to $T C; the peak was $hot C"; hot=; }
+		fi
+	done
+}
+
+case $1 in
+run) run ;;
+note) shift; mkdir -p "$DIR"; rotate; say "$*" ;;
+show) cat "$LOG.old" "$LOG" 2>/dev/null | tail -n "${2:-200}" ;;
+path) echo "$LOG" ;;
+*) echo "usage: $0 run | note TEXT | show [N] | path" >&2; exit 64 ;;
+esac

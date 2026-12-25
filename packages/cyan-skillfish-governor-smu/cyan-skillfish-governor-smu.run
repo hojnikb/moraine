@@ -1,4 +1,40 @@
 #!/bin/sh
+# Start the governor with room to throttle.
+#
+# The governor can only slow down as far as the lowest voltage point. With a
+# single point (Moraine's fixed 1500 MHz, up to 0.9.2) that is nowhere: the
+# temperature limit was in the file, but nothing could act on it. If the
+# lowest point is above 1000 MHz, add the lower part of the upstream curve
+# for it. The clock range stays as configured, so these points are used for
+# nothing but heat. /etc is not changed; the result is in /run.
+
+for conf; do :; done                 # the last argument
+eff=/run/moraine/governor.toml
+
+if [ -r "$conf" ] && mkdir -p /run/moraine && awk '
+	function flush() { if (inp && f != "" && v != "" && (lf == "" || f + 0 < lf + 0)) { lf = f; lv = v } f = v = "" }
+	{ line = $0; sub(/#.*/, "", line); gsub(/[ \t_\r]/, "", line) }
+	line ~ /^\[/ { flush(); inp = (line == "[[safe-points]]"); inr = (line == "[frequency-range]") }
+	inp && line ~ /^frequency=/ { f = substr(line, 11) }
+	inp && line ~ /^voltage=/ { v = substr(line, 9) }
+	inr && line ~ /^min=[0-9]/ { min = substr(line, 5) }
+	{ print }
+	END {
+		flush()
+		# without a configured minimum the points would lower the idle clock
+		if (lf == "" || min == "") exit
+		n = split("1000 800 1175 850", p, " ")
+		for (i = 1; i < n; i += 2) if (p[i] + 0 < lf + 0) {
+			mv = (p[i + 1] + 0 < lv + 0) ? p[i + 1] : lv
+			printf "\n[[safe-points]]   # room to throttle\nfrequency = %d\nvoltage = %d\n", p[i], mv
+		}
+	}' "$conf" > "$eff.new" && mv "$eff.new" "$eff"; then
+	n=$#
+	while [ "$n" -gt 1 ]; do set -- "$@" "$1"; shift; n=$((n - 1)); done
+	shift
+	set -- "$@" "$eff"
+fi
+
 # Never let the OOM killer pick the thing holding the GPU clocks/voltage.
 echo -1000 > /proc/self/oom_score_adj 2>/dev/null
 exec /usr/bin/cyan-skillfish-governor-smu "$@"

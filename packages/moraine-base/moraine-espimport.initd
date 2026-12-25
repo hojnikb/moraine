@@ -38,9 +38,10 @@ start() {
 		tr -d '\r' < "$dir/llama-server.conf" > /etc/conf.d/llama-server
 		chmod 600 /etc/conf.d/llama-server
 		changed="$changed llama-server.conf"
-		# a config with a model means "run the server"
+		# a config with a model means "run the server", until someone
+		# switches that off
 		grep -q '^LLAMA_MODEL="[^"]' /etc/conf.d/llama-server &&
-			rc-update add llama-server default >/dev/null 2>&1
+			/usr/libexec/moraine/llama-autostart first
 	fi
 	if [ -s "$dir/root-password" ]; then
 		local pw

@@ -1,0 +1,214 @@
+From: Moraine
+Subject: [PATCH] drm/amdgpu/gfx10: BC-250 compute units: unlock, masks, checks
+
+For linux 7.3.11. Derived from duggasco's 40 CU unlock (GPL-2.0,
+https://github.com/duggasco/bc250-40cu-unlock, ae7c30c):
+
+- the three registers it writes per shader array (CC enumeration, SPI
+  dispatch, RLC always-on) now follow amdgpu.disable_cu. Before, mode 3 set
+  the SPI mask to all WGPs whatever disable_cu said. The idea of masking in
+  all three registers comes from ForceConstant's and MastaG's
+  bc250_cc_wgp_mask patch (https://github.com/MastaG/linux-cachyos-bc250).
+- after RLC and CP start the layout is read back and repaired, and enabled
+  WGPs are taken out of the TLB/cache invalidation opt-outs that belong to
+  harvested ones (bc250_cu_inval=0 turns that off).
+- the fused layout is remembered, so a second hw_init (GPU reset) doesn't
+  take our own values for the fuses, and is logged in stock mode too.
+- the probe modes 1, 2 and 4 are gone.
+
+Only PCI device 0x13FE; no register is written with mode 0 and no mask.
+
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c	2026-12-25 12:52:42.153645633 +0100
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v10_0.c	2026-12-25 13:06:18.249859628 +0100
+@@ -26,6 +26,23 @@
+ #include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
++
++/*
++ * BC-250 compute units. The board ships with 24 of its 40 CUs enabled.
++ * Unlock by duggasco (https://github.com/duggasco/bc250-40cu-unlock); masks,
++ * checks and logging by Moraine.
++ */
++static int bc250_cc_write_mode;
++module_param(bc250_cc_write_mode, int, 0444);
++MODULE_PARM_DESC(bc250_cc_write_mode,
++	"BC-250: 0 = CUs as fused (24), 3 = enable all (40); disable_cu masks WGPs in both");
++static bool bc250_cu_inval = true;
++module_param(bc250_cu_inval, bool, 0444);
++MODULE_PARM_DESC(bc250_cu_inval,
++	"BC-250: make sure enabled WGPs take part in TLB and cache invalidation (default: Y)");
++#define BC250_PCI_DEVICE_ID 0x13FE
++#define BC250_WGPS_PER_SA 5
++#define BC250_WGP_ALL 0x1f
+ #include "amdgpu.h"
+ #include "amdgpu_gfx.h"
+ #include "amdgpu_psp.h"
+@@ -3685,6 +3702,7 @@
+ static void gfx_v10_0_select_se_sh(struct amdgpu_device *adev, u32 se_num,
+ 				   u32 sh_num, u32 instance, int xcc_id);
+ static u32 gfx_v10_0_get_wgp_active_bitmap_per_sh(struct amdgpu_device *adev);
++static void bc250_cu_check(struct amdgpu_device *adev);
+ 
+ static int gfx_v10_0_rlc_backdoor_autoload_buffer_init(struct amdgpu_device *adev);
+ static void gfx_v10_0_rlc_backdoor_autoload_buffer_fini(struct amdgpu_device *adev);
+@@ -7534,6 +7552,8 @@
+ 	if (r)
+ 		return r;
+ 
++	bc250_cu_check(adev);
++
+ 	if (amdgpu_ip_version(adev, GC_HWIP, 0) == IP_VERSION(10, 3, 0))
+ 		gfx_v10_3_program_pbb_mode(adev);
+ 
+@@ -10118,6 +10138,142 @@
+ 	return cu_active_bitmap;
+ }
+ 
++/* What the fuses say, read once: a reset runs hw_init again, after we wrote */
++static struct {
++	bool known;
++	bool changed;
++	u32 cc[2][2], spi[2][2];
++	u32 want[2][2];
++} bc250_cu;
++
++static bool bc250_cu_applies(struct amdgpu_device *adev)
++{
++	return adev->pdev->device == BC250_PCI_DEVICE_ID &&
++	       adev->gfx.config.max_shader_engines == 2 &&
++	       adev->gfx.config.max_sh_per_se == 2;
++}
++
++/*
++ * Decide which WGPs run and tell all three places: CC (what the driver and
++ * Vulkan count), SPI (where waves are sent) and RLC (what stays powered).
++ * disable_cu alone only reaches GC_USER_SHADER_ARRAY_CONFIG, so with every
++ * WGP enabled in the SPI a masked, possibly bad one was left in its mask.
++ * Called with grbm_idx_mutex held.
++ */
++static void bc250_cu_setup(struct amdgpu_device *adev, unsigned int *disabled)
++{
++	u32 powered = 0;
++	int se, sh;
++
++	if (!bc250_cu_applies(adev))
++		return;
++
++	bc250_cu.changed = false;
++	for (se = 0; se < 2; se++) {
++		for (sh = 0; sh < 2; sh++) {
++			u32 fused, want, cc, spi;
++
++			gfx_v10_0_select_se_sh(adev, se, sh, 0xffffffff, 0);
++			if (!bc250_cu.known) {
++				bc250_cu.cc[se][sh] = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++				bc250_cu.spi[se][sh] = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
++			}
++			fused = ~(bc250_cu.cc[se][sh] >>
++				  CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT) & BC250_WGP_ALL;
++			want = bc250_cc_write_mode == 3 ? BC250_WGP_ALL : fused;
++			want &= ~disabled[se * 2 + sh];
++			if (!want) {
++				dev_warn(adev->dev, "bc250-40cu: se=%d sh=%d has no WGP left, mask ignored\n",
++					 se, sh);
++				want = fused;
++				disabled[se * 2 + sh] = 0;
++			}
++			bc250_cu.want[se][sh] = want;
++			powered |= want;
++
++			if (want != fused) {
++				WREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG,
++					     (~want & BC250_WGP_ALL) <<
++					     CC_GC_SHADER_ARRAY_CONFIG__INACTIVE_WGPS__SHIFT);
++				WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, want);
++				bc250_cu.changed = true;
++			}
++			cc = RREG32_SOC15(GC, 0, mmCC_GC_SHADER_ARRAY_CONFIG);
++			spi = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK);
++			dev_info(adev->dev,
++				 "bc250-40cu-enable: mode=%d se=%d sh=%d CC=0x%08x->0x%08x SPI=0x%08x->0x%08x fused=0x%02x enabled=0x%02x\n",
++				 bc250_cc_write_mode, se, sh, bc250_cu.cc[se][sh], cc,
++				 bc250_cu.spi[se][sh], spi, fused, want);
++		}
++	}
++	bc250_cu.known = true;
++	gfx_v10_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
++	if (bc250_cu.changed)
++		WREG32_SOC15(GC, 0, mmRLC_PG_ALWAYS_ON_WGP_MASK, powered);
++}
++
++/*
++ * After the RLC and the CP are up (either may rewrite registers): is the
++ * layout still ours, and do the enabled WGPs hear invalidations?
++ *
++ * On Navi 1x gfx_v10_0_tcp_harvest() excludes harvested WGPs from TLB
++ * (UTCL1_UTCL0_INVREQ_DISABLE: TCP [9:0], SQC [19:10]) and cache
++ * (GCRD_SA_TARGETS_DISABLE: TCP [9:0], SQC [14:10]) invalidation. It isn't
++ * run on this chip, so whatever the firmware left there describes 24 CUs. A
++ * WGP that runs but is excluded keeps stale translations. Only the bits of
++ * enabled WGPs are ever cleared, nothing is set.
++ */
++static void bc250_cu_check(struct amdgpu_device *adev)
++{
++	int se, sh, k;
++
++	if (!bc250_cu_applies(adev) || !bc250_cu.known || !bc250_cu.changed)
++		return;
++
++	mutex_lock(&adev->grbm_idx_mutex);
++	for (se = 0; se < 2; se++) {
++		for (sh = 0; sh < 2; sh++) {
++			u32 want = bc250_cu.want[se][sh], tlb = 0, cache = 0;
++			u32 cc, spi, inv, inv_new, gcrd, gcrd_new;
++
++			for (k = 0; k < BC250_WGPS_PER_SA; k++) {
++				if (!(want & BIT(k)))
++					continue;
++				tlb |= 3 << (2 * k) | 3 << (2 * (BC250_WGPS_PER_SA + k));
++				cache |= 3 << (2 * k) | 1 << (2 * BC250_WGPS_PER_SA + k);
++			}
++
++			gfx_v10_0_select_se_sh(adev, se, sh, 0xffffffff, 0);
++			cc = gfx_v10_0_get_wgp_active_bitmap_per_sh(adev);
++			spi = RREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK) & BC250_WGP_ALL;
++			if (spi != want) {
++				WREG32_SOC15(GC, 0, mmSPI_PG_ENABLE_STATIC_WGP_MASK, want);
++				dev_warn(adev->dev,
++					 "bc250-cu-check: se=%d sh=%d SPI was 0x%02x, set to 0x%02x again\n",
++					 se, sh, spi, want);
++			}
++			inv = inv_new = RREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE);
++			gcrd = gcrd_new = RREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE);
++			if (bc250_cu_inval) {
++				if (inv & tlb) {
++					inv_new = inv & ~tlb;
++					WREG32_SOC15(GC, 0, mmUTCL1_UTCL0_INVREQ_DISABLE, inv_new);
++				}
++				if (gcrd & cache) {
++					gcrd_new = gcrd & ~cache;
++					WREG32_SOC15(GC, 0, mmGCRD_SA_TARGETS_DISABLE, gcrd_new);
++				}
++			}
++			dev_info(adev->dev,
++				 "bc250-cu-check: se=%d sh=%d enabled=0x%02x counted=0x%02x INVREQ_DISABLE=0x%08x->0x%08x GCRD_DISABLE=0x%08x->0x%08x %s\n",
++				 se, sh, want, cc, inv, inv_new, gcrd, gcrd_new,
++				 cc == want ? "ok" : "MISMATCH");
++		}
++	}
++	gfx_v10_0_select_se_sh(adev, 0xffffffff, 0xffffffff, 0xffffffff, 0);
++	mutex_unlock(&adev->grbm_idx_mutex);
++}
++
+ static int gfx_v10_0_get_cu_info(struct amdgpu_device *adev,
+ 				 struct amdgpu_cu_info *cu_info)
+ {
+@@ -10131,6 +10287,7 @@
+ 	amdgpu_gfx_parse_disable_cu(adev, disable_masks, 4, 2);
+ 
+ 	mutex_lock(&adev->grbm_idx_mutex);
++	bc250_cu_setup(adev, disable_masks);
+ 	for (i = 0; i < adev->gfx.config.max_shader_engines; i++) {
+ 		for (j = 0; j < adev->gfx.config.max_sh_per_se; j++) {
+ 			bitmap = i * adev->gfx.config.max_sh_per_se + j;

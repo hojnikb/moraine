@@ -1,0 +1,24 @@
+--- a/src/governor.rs	2026-12-25 12:53:06.604687921 +0100
++++ b/src/governor.rs	2026-12-25 12:53:06.617846987 +0100
+@@ -411,14 +411,20 @@
+         if let Some(max_temp) = self.params.temperature.throttling_temp {
+             let min_freq = *self.params.allowed_frequency_range.start();
+             if temp > max_temp && self.max_freq > min_freq + self.params.significant_change {
++                if self.max_freq == *self.requested_range.end() {
++                    info!("throttling: {temp} C is above {max_temp} C, lowering the clock");
++                }
+                 self.max_freq -= self.params.significant_change;
+                 debug!("throttling temp {temp} freq {}", self.max_freq);
+             } else if let Some(recovery_temp) = self.params.temperature.throttling_recovery_temp
+                 && temp < recovery_temp
+                 && self.max_freq != *self.requested_range.end()
+             {
++                info!(
++                    "throttling over: {temp} C, clock was down to {} MHz",
++                    self.max_freq
++                );
+                 self.max_freq = *self.requested_range.end();
+-                debug!("recover throttling temp {temp} freq {}", self.max_freq);
+             }
+         }
+ 

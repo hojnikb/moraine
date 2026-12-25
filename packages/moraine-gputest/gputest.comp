@@ -1,0 +1,35 @@
+#version 450
+// One pass of moraine-gputest. Every step has exactly one right answer, which
+// gputest.c works out on the CPU (expect(), keep the two in step):
+//   integer and float arithmetic, shared memory with a barrier, and reads
+//   scattered over a table, which go through caches and address translation.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer T { uint table[]; };
+layout(std430, binding = 1) writeonly buffer A { uint out_int[]; };
+layout(std430, binding = 2) writeonly buffer F { uint out_flt[]; };
+layout(push_constant) uniform P { uint table_mask; uint iters; };
+shared uint lds[256];
+
+void main()
+{
+	uint i = gl_GlobalInvocationID.x, l = gl_LocalInvocationID.x;
+	uint x = i * 2654435761u + 12345u, y = i ^ 0x5bd1e995u;
+	precise float f = 1.0 + float(i & 4095u) * (1.0 / 4096.0);
+
+	for (uint j = 0u; j < iters; j++) {
+		x = x * 1664525u + 1013904223u + j;
+		y = (y << 7 | y >> 25) + (x ^ x >> 15);
+		// two roundings, always: "precise" forbids fusing them. fma() would
+		// leave it to the driver, and the right answer must not depend on that
+		precise float g = f * 0.99951171875;
+		f = g + float(y & 1023u) * (1.0 / 1048576.0);
+		if ((j & 15u) == 0u)
+			x ^= table[y & table_mask];
+	}
+	lds[l] = x ^ y;
+	barrier();
+	x += lds[(l * 17u + 5u) & 255u];
+	y ^= lds[l ^ 255u];
+	out_int[i] = x ^ y;
+	out_flt[i] = floatBitsToUint(f);
+}

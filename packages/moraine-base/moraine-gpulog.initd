@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+# Keeps a small log of GPU errors, heat and unclean ends that survives a
+# hang: moraine-gpu-report shows it.
+
+name="moraine-gpulog"
+description="GPU error and temperature log"
+command="/usr/sbin/moraine-gpulog"
+command_args="run"
+command_background=true
+pidfile="/run/moraine-gpulog.pid"
+
+depend() {
+	need localmount
+	after hwdrivers modules moraine-data
+	before llama-server
+}
