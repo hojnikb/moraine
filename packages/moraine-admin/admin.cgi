@@ -795,6 +795,13 @@ hidden_q36() {
 	done
 	echo
 }
+hidden_common() {   # what every engine has
+	local i
+	for i in engine:M_ENGINE kv:M_KV ctx:M_CTX port:M_PORT extra:M_EXTRA; do
+		printf '<input type="hidden" name="%s" value="%s">' "${i%%:*}" "$(h "$(eval "printf %s \"\$${i#*:}\"")")"
+	done
+	echo
+}
 
 # Same rules as the moraine-setup wizard. Prints the first problem.
 validate_state() {
@@ -1274,6 +1281,11 @@ $( [ "$mm" -gt 0 ] && printf '<tr><th>Vision projector</th><td>%s MiB</td></tr>'
 <p class="hint">Estimates; the server log shows the real allocations$( star && echo ' (QuarkStar/PreonStar: the "context buffers" line)')$( star && [ "$Q_SSD" = on ] && echo '. With SSD streaming only part of the weights stays in memory; the weights figure is a rough third of the file')$( star && [ "$(q36_model_kind)" = moe ] && [ "$Q_MTP" != on ] && [ "$MI_LAYERS" = 41 ] && echo '. The MTP head (~318 MiB) stays on disk unless speculative decoding is on'). Press "Update estimate" after changing settings.</p>
 EOF
 		fi
+	else
+		# no model, so no settings to show: keep them for when one is picked
+		hidden_llama
+		hidden_q36
+		hidden_common
 	fi
 	cat <<EOF
 <div class="row" style="margin-top:20px">
