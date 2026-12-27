@@ -9,8 +9,8 @@ Downloads, and the releases before 0.3, are on the
 
 ## 0.9.5 (27 December 2026)
 
-This one is about security. **Please update.** Thanks to the user who read the
-source and reported the first two; the other two turned up while looking.
+This one is about security. **Please update.** Thanks to **@daelikon**, who read
+the source and reported the first two; the other two turned up while looking.
 
 **What was wrong in 0.9.4 and older**
 
