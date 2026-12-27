@@ -2,6 +2,7 @@
 # moraine-gpu-report: everything about the GPU's settings, state and history
 # on one page, for finding out why a board is unstable, or for pasting into
 # an issue. Holds no names, addresses, keys or prompts.
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-gpu-report "$@"      # see /etc/doas.d/moraine.conf
 
 GOV=/etc/cyan-skillfish-governor-smu/config.toml
 EFF=/run/moraine/governor.toml

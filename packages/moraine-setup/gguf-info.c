@@ -10,11 +10,14 @@
  *   -t  also print one "tensor<TAB>NAME" line per tensor (after the
  *       metadata), e.g. to tell which shard of a split model holds what.
  */
+#define _GNU_SOURCE
 #include <errno.h>
+#include <grp.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 enum { T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL, T_STR, T_ARR,
        T_U64, T_I64, T_F64 };
@@ -22,7 +25,7 @@ enum { T_U8, T_I8, T_U16, T_I16, T_U32, T_I32, T_F32, T_BOOL, T_STR, T_ARR,
 static FILE *f;
 
 static void die(const char *m) { fprintf(stderr, "moraine-gguf-info: %s\n", m); exit(1); }
-static void rd(void *p, size_t n) { if (fread(p, 1, n, f) != n) die("truncated file"); }
+static void rd(void *p, size_t n) { if (n && fread(p, 1, n, f) != n) die("truncated file"); }
 static uint32_t u32(void) { uint32_t v; rd(&v, 4); return v; }
 static uint64_t u64(void) { uint64_t v; rd(&v, 8); return v; }
 
@@ -94,7 +97,12 @@ static void print_value(const char *key, uint32_t t)
 		if (et == T_STR) {
 			for (uint64_t i = 0; i < n; i++) {
 				uint64_t l = u64();
-				if (fseeko(f, (off_t)l, SEEK_CUR)) die("seek failed");
+				/* vocabularies: 200,000 short strings. Reading
+				 * past them is far cheaper than a seek each,
+				 * which throws the buffer away. */
+				char skip[1024];
+				if (l <= sizeof(skip)) rd(skip, l);
+				else if (l > INT64_MAX || fseeko(f, (off_t)l, SEEK_CUR)) die("seek failed");
 			}
 		} else if (et < sizeof(tsize) / sizeof(tsize[0]) && tsize[et]) {
 			if (fseeko(f, (off_t)(n * tsize[et]), SEEK_CUR)) die("seek failed");
@@ -115,7 +123,13 @@ int main(int argc, char **argv)
 	if (argc != 2) { fprintf(stderr, "usage: %s [-t] FILE.gguf\n", argv[0]); return 2; }
 	f = fopen(argv[1], "rb");
 	if (!f) { fprintf(stderr, "moraine-gguf-info: %s: %s\n", argv[1], strerror(errno)); return 1; }
+	/* The setup tool and the admin page run this as root on files from
+	 * anywhere (downloads, USB sticks). Root was only needed to open the
+	 * file: read it as nobody. */
+	if (geteuid() == 0 && (setgroups(0, NULL) || setresgid(65534, 65534, 65534) || setresuid(65534, 65534, 65534)))
+		die("cannot drop privileges");
 
+	setvbuf(f, NULL, _IOFBF, 1 << 16);
 	char magic[4];
 	rd(magic, 4);
 	if (memcmp(magic, "GGUF", 4)) die("not a GGUF file");

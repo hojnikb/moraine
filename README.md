@@ -19,7 +19,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.9.4, early and experimental. It boots, it loads
+> **Status:** version 0.9.5, early and experimental. It boots, it loads
 > models, it answers questions. Occasionally it answers them *correctly*.
 > Rough edges are included free of charge.
 > [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are
@@ -34,7 +34,8 @@ use is a megabyte the model gets.** It will bring this up at parties.
 | [Quick start](#quick-start) | [40 compute units, clocks and heat](#40-compute-units-clocks-and-heat) | [What's inside](#whats-inside) |
 | [Finding your way around](#finding-your-way-around) | [Updates](#updates) | [Building from source](#building-from-source) |
 | [Which model, which engine?](#which-model-which-engine) | [When something misbehaves](#when-something-misbehaves) | [Acknowledgements](#acknowledgements) |
-| [Where the memory goes](#where-the-memory-goes) | [Good to know](#good-to-know) | [License](#license) and [disclaimer](#disclaimer-an-ai-built-this) |
+| [Where the memory goes](#where-the-memory-goes) | [Accounts and security](#accounts-and-security) | [License](#license) and [disclaimer](#disclaimer-an-ai-built-this) |
+| | [Good to know](#good-to-know) | |
 
 ---
 
@@ -78,16 +79,17 @@ bookshelf.
 
 3. *(Optional)* **Prepare the login.** Open the small FAT partition `MORAINE`
    and add SSH keys (`moraine/authorized_keys`) or a password
-   (`moraine/root-password`).
+   (`moraine/password`).
 
 4. **Boot** the BC-250 from it (UEFI). On first boot the data partition
    stretches to fill the whole drive, like a cat on a warm bed, leaving room
    at the end for the second system slot that updates go into.
 
-5. **Log in** as `root` / `moraine`, on the console or over SSH. The console
-   shows the box's IP address. Yes, really. No, it's not staying that way:
-   the setup tool nags you to change it immediately, and then offers the
-   wizard.
+5. **Log in** as `moraine` / `moraine`, on the console, over SSH or on the
+   admin page. The console shows the box's IP address. Yes, really. No, it's
+   not staying that way: the setup tool nags you to change it immediately, and
+   then offers the wizard. The admin page doesn't even nag. It just won't let
+   you in any further.
 
 6. **Get a model and create a profile.** Two ways, same result:
    - in a browser: `http://<box>:8081/`, page *Models*, then *New profile*
@@ -98,8 +100,8 @@ bookshelf.
    is writable by every user):
 
    ```sh
-   scp model.gguf root@moraine:/models/
-   ssh -t root@moraine moraine-setup
+   scp model.gguf moraine@moraine:/models/
+   ssh -t moraine@moraine moraine-setup
    ```
 
 7. **Say hello:**
@@ -124,8 +126,8 @@ plays along.
 | `http://<box>:8080/v1` | The API, OpenAI-compatible |
 | `http://<box>:8080/` | llama.cpp's chat page, if you switch it on in the profile |
 | `http://<box>:8080/ui` | llama-swap's page, in [swap mode](#model-profiles-and-swap-mode) |
-| `http://<box>:8081/` | The admin page. Log in with `root` and the root password |
-| `ssh root@<box>` | A shell, for people who prefer their buttons typed |
+| `http://<box>:8081/` | The admin page. Same user and password as everywhere |
+| `ssh moraine@<box>` | A shell, for people who prefer their buttons typed |
 
 | Command | What it does |
 |---|---|
@@ -135,6 +137,11 @@ plays along.
 | `moraine-drives list` | Other disks: what is mounted, and whether it's writable |
 | `moraine-update check` | Looks for a new release ([more](#updates)) |
 | `moraine-gputest`, `moraine-gpu-report` | GPU trouble? [Start here](#gpu-errors-crashes-wrong-output) |
+
+`moraine` is a normal user. Whatever needs root asks for your password (once
+in a while, not every time): `moraine-setup` does so by itself, for anything
+else there is `doas`, which is `sudo` after a diet. More in
+[Accounts and security](#accounts-and-security).
 
 | Files | Where |
 |---|---|
@@ -273,6 +280,9 @@ On port 8081, for the days SSH feels like effort:
   Alpenglow, Glacier) to 1986 (Night shift). They are drawn entirely by your
   browser from one 22 KB style sheet, so the board spends nothing on looking
   good. Fonts, colours, sizes and corners can be tuned with a live preview.
+- **Behind a proper door.** You sign in, you can sign out, and after a few
+  wrong passwords it takes longer and longer to answer, as any sensible person
+  would.
 - **Practically free.** It's busybox `httpd` plus shell scripts, idling at a
   few hundred KB of RAM, because the alternative was a Python web framework
   and we've all seen what those eat.
@@ -315,7 +325,7 @@ Because nobody's first instinct at 11 p.m. is to hand-edit `/etc/conf.d`.
   image? `MEM_SAVE="no"` in `config.env` brings back the defaults.)
 - **Configurable from literally any computer.** The boot partition is plain
   FAT32, the one filesystem every operating system has agreed to tolerate.
-  Drop `authorized_keys`, a `root-password` or a `llama-server.conf` into its
+  Drop `authorized_keys`, a `password` or a `llama-server.conf` into its
   `moraine/` folder from Windows, macOS or Linux before first boot.
 - **No bootloader.** Kernel, initramfs and command line are one Unified Kernel
   Image loaded directly by the UEFI firmware. No menu, no timeout, no five
@@ -410,6 +420,34 @@ moraine-update log
 more, and copy `/etc/moraine` and your models off first. From 0.9 on, updates
 do it.
 
+## Accounts and security
+
+| | |
+|---|---|
+| **`moraine`** | The user to log in with: SSH, console, admin page. Runs things as root with `doas` and its password |
+| **`root`** | Same password. Works on the console and the admin page; over SSH only with a key (boards updated from 0.9.4 or older keep password logins for root, so nobody is locked out by an update) |
+| **`llama`** | Runs the LLM server. Can read models and talk to the GPU |
+| **`moraine-dl`** | Does downloads, uploads, copies and pruning. Can write to `/models` |
+| **`moraine-web`** | Runs the web server of the admin page. Can ask to see the admin page, and is asked for the password like everybody else |
+
+What still runs as root, because it has to: the GPU governor (it talks to the
+chip's power controller), the GPU log, updates, and the parts of the setup tool
+and admin page that change the system, once you have signed in.
+
+**One password for everything.** Change it in `moraine-setup` (*System*), on
+the admin page (*System*), or by putting a file named `password` in the boot
+partition's `moraine/` folder. More people? `doas adduser NAME`, and
+`doas addgroup NAME wheel` if they may administer the box.
+
+**Keep it on a network you trust.** The API and the admin page speak plain
+HTTP, so somebody who can listen in on your network can read along. Don't
+forward the ports to the internet. If you need to get in from outside, use a
+VPN or an SSH tunnel:
+
+```sh
+ssh -L 8081:localhost:8081 -L 8080:localhost:8080 moraine@<box>
+```
+
 ## When something misbehaves
 
 ### A model won't load, or won't stop
@@ -449,7 +487,7 @@ Out of memory? See [Where the memory goes](#where-the-memory-goes).
 
 Short, important, mildly stern.
 
-- **Default credentials** (`root` / `moraine`) exist so you can log in the
+- **Default credentials** (`moraine` / `moraine`) exist so you can log in the
   first time. Change them. The internet is mostly made of people who didn't.
 - **API keys are per profile.** llama.cpp and PreonStar take one; QuarkStar
   has none, so anyone on your network can use such a profile's API. Swap mode
@@ -489,15 +527,16 @@ Short, important, mildly stern.
 
 ## What's new
 
-**0.9.4** (there is no 0.9.3):
+**0.9.5**, the one about security. **Please update**: up to 0.9.4, a web page
+you visited could send commands to the admin page behind your back, and a
+crafted profile could run anything as root.
 
-- **"Start at boot: off" stays off.** It is a setting of its own now and only
-  you change it.
-- **40 CU mode, taken apart and put back together.** The governor always has
-  room to throttle, masked units are switched off everywhere, and Moraine checks
-  and logs what the firmware did to the unlocked ones.
-- **A GPU log that survives a crash**, and **a GPU test that checks the
-  answers**.
+- **A real login for the admin page**, and a check on every form that it came
+  from you.
+- **Profiles are data now**, never code, and picky about what goes in.
+- **A normal user account.** You log in as `moraine`; downloads, model files
+  and the web server no longer run as root.
+- Newer llama.cpp, QuarkStar, PreonStar and base system.
 
 The full story, and every release before it, is in the
 [changelog](CHANGELOG.md).
@@ -509,10 +548,10 @@ The full story, and every release before it, is in the
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
 | Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with Moraine's rebase of the [BC-250 40 CU unlock](https://github.com/duggasco/bc250-40cu-unlock) (WGP masks, checks and logging added) |
 | GPU driver | Mesa 26.3.3, RADV only, built without LLVM |
-| llama.cpp | [b13710](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
+| llama.cpp | [b13734](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
 | llama.cpp-bc250 | [rev 42](https://github.com/hojnikb/llama.cpp-bc250) (llama.cpp b13666 + BC-250 patches: NVMe mode, fused Inkling ops): `llama-server-bc250`, `llama-bench-bc250` |
-| QuarkStar | Commit [`994b292`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
-| PreonStar | Commit [`0811799`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
+| QuarkStar | Commit [`81eafcd`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
+| PreonStar | Commit [`3e74650`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
 | Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v286 (upstream release binary) |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch, commit `34cea69` + 3 patches |

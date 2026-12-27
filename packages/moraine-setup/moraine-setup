@@ -7,7 +7,8 @@
 #   * GTT pool size
 #
 # Everything is written to the normal config files, so it persists and is
-# applied at boot. Run as root.
+# applied at boot. Needs root: started by a user of the group wheel (such as
+# "moraine"), it asks for the password and carries on through doas.
 
 VERSION=2.0
 # One of these goes next to the title of every screen.
@@ -895,6 +896,49 @@ $set_n option(s) changed. Choose \"Next\" when done." \
 
 # --- wizard state ---
 
+STATE_VARS="M_PATH M_MMPROJ M_CTX M_KV M_FA M_NP M_UB M_LM M_REASON M_CTXCP
+	M_ALIAS M_PORT M_APIKEY M_TEMP M_EXTRA M_WEBUI
+	M_ENGINE Q_MTP Q_SSD Q_SSDCACHE Q_PREFILL Q_SESS Q_WARM Q_KVDISK
+	M_NVME M_PRESET M_MOEWARM"
+
+# These values end up between quotes in files other programs read: this
+# state file, /etc/conf.d/llama-server (OpenRC sources it, as root) and
+# llama-swap's YAML. So no quotes, nothing a shell expands, no control
+# characters (a newline would start a line of its own), in any of them.
+# Checked where they are read and where they are written, whatever the
+# menus and the admin page checked before.
+val_ok() {
+	case $1 in *[[:cntrl:]]*|*[\"\$\`\\\;\|\&\<\>\']*) return 1 ;; esac
+	return 0
+}
+state_ok() {   # sets BADVAR to the first variable that must not be written
+	local i v
+	BADVAR=P_NAME; val_ok "$P_NAME" || return 1
+	for i in $STATE_VARS; do
+		eval "v=\$$i"; BADVAR=$i; val_ok "$v" || return 1
+	done
+	for i in $(adv_ids); do
+		BADVAR=A_$i; val_ok "$(adv_get "$i")" || return 1
+	done
+	BADVAR=
+}
+
+# Read a state or profile file: KEY='value' lines with known keys. The file
+# is data and is never run (until 0.9.4 it was sourced).
+state_read() {   # file
+	local l k v known advs
+	known=" P_NAME $(echo $STATE_VARS) " advs=" $(echo $(adv_ids)) "
+	while IFS= read -r l || [ -n "$l" ]; do
+		case $l in [A-Z]*=\'*\') ;; *) continue ;; esac
+		k=${l%%=*}; v=${l#*=\'}; v=${v%\'}
+		val_ok "$v" || continue
+		case $k in *[!A-Za-z0-9_]*) continue ;; esac
+		case $known in *" $k "*) eval "$k=\$v"; continue ;; esac
+		case $k in A_?*) case $advs in *" ${k#A_} "*) adv_set "${k#A_}" "$v" ;; esac ;; esac
+	done < "$1"
+	return 0
+}
+
 state_load() {   # [file]  default: the wizard state (= active configuration)
 	local f=${1:-$STATE}
 	M_PATH= M_MMPROJ= M_CTX=16384 M_KV=q8_0/q8_0 M_FA=on M_NP=1 M_UB=512 M_LM=dio
@@ -903,7 +947,7 @@ state_load() {   # [file]  default: the wizard state (= active configuration)
 	M_NVME=off M_PRESET=balanced M_MOEWARM=on
 	P_NAME=
 	adv_reset
-	[ -f "$f" ] && . "$f"
+	[ -f "$f" ] && state_read "$f"
 	# Moraine 0.9 and 0.9.1 had one llama.cpp, the fork; since 0.9.2 NVMe
 	# mode is the engine bc250
 	[ "${M_ENGINE:-llama}" = llama ] && [ "$M_NVME" = on ] && M_ENGINE=bc250
@@ -917,21 +961,19 @@ state_load() {   # [file]  default: the wizard state (= active configuration)
 
 state_save() {   # [file]  default: the wizard state
 	local f=${1:-$STATE} i
+	state_ok || { echo "not saved: $BADVAR contains a quote, a line break or another character that is not allowed" >&2; return 1; }
 	mkdir -p "${f%/*}"
+	( umask 077
 	{
 		echo "# moraine-setup: model + llama-server settings${P_NAME:+ (profile $P_NAME)}"
 		echo "P_NAME='$P_NAME'"
-		for i in M_PATH M_MMPROJ M_CTX M_KV M_FA M_NP M_UB M_LM M_REASON M_CTXCP \
-		         M_ALIAS M_PORT M_APIKEY M_TEMP M_EXTRA M_WEBUI \
-		         M_ENGINE Q_MTP Q_SSD Q_SSDCACHE Q_PREFILL Q_SESS Q_WARM Q_KVDISK \
-		         M_NVME M_PRESET M_MOEWARM; do
+		for i in $STATE_VARS; do
 			eval "printf \"%s='%s'\\n\" \"\$i\" \"\$$i\""
 		done
 		for i in $(adv_ids); do
 			printf "A_%s='%s'\n" "$i" "$(adv_get "$i")"
 		done
-	} > "$f"
-	chmod 600 "$f"
+	} > "$f.new" ) && mv -f "$f.new" "$f"
 }
 
 # --- step 1: model ---
@@ -1404,6 +1446,9 @@ write_llama_conf() {
 	local ctx bp lt
 	[ "$M_CTX" = auto ] && ctx= || ctx=$M_CTX
 	star && [ -z "$ctx" ] && ctx=32768
+	# this file is sourced as root
+	state_ok && val_ok "$(engine_args)" && val_ok "$ctx" ||
+		{ echo "configuration not written: ${BADVAR:-the arguments} contain characters that are not allowed" >&2; return 1; }
 	bp=$(conf_get "$LLAMA_CONF" LLAMA_BOOT_PROGRESS); : "${bp:=yes}"
 	lt=$(conf_get "$LLAMA_CONF" LLAMA_LOAD_TIMEOUT); : "${lt:=900}"
 	backup "$LLAMA_CONF"
@@ -2091,7 +2136,7 @@ q36_bench() {   # prints a short report
 }
 
 llama_wizard() {   # [profile [new]]  edit a profile, or start a new one
-	local step=1 model kv tot budget ctxs pname=$1 name kvwhere
+	local step=1 model kv tot budget ctxs pname=$1 name kvwhere err
 	if [ -n "$pname" ]; then state_load "$(profile_file "$pname")"
 	elif [ "$2" = new ]; then state_load; P_NAME= M_ALIAS=   # alias follows the new model
 	elif [ "$2" = found ]; then state_load "$TMP/found.state"; P_NAME= M_ALIAS=   # from the model search
@@ -2163,7 +2208,9 @@ Save as a profile and run it?" 0 0; then
 				fi
 				P_NAME=$name
 				mkdir -p "$PROFILE_DIR"
-				state_save "$(profile_file "$name")"
+				if ! err=$(state_save "$(profile_file "$name")" 2>&1); then
+					msg "$err" "Profile"; step=7; continue
+				fi
 				state_save
 				"$AUTOSTART" first
 				echo "$name" > "$ACTIVE_FILE"
@@ -2717,7 +2764,7 @@ Done:       $line
 		c|C)
 			if yesno "Cancel the download of $n?
 The partial file is deleted." "Cancel download"; then
-				kill "$(cat "$DL_DIR/$n.wget" 2>/dev/null)" "$(dl_kv "$n" pid)" 2>/dev/null
+				"$DLD" cancel "$n"
 				sleep 1
 				msg "Download of $n cancelled." "Download"; return 0
 			fi ;;
@@ -2895,7 +2942,7 @@ Leave empty to remove the saved token." 0 74) || return 0
 	if [ -z "$t" ]; then rm -f /etc/moraine/hf-token; msg "Token removed." "Hugging Face"; return 0; fi
 	case $t in *[!A-Za-z0-9_-]*) msg "That does not look like a Hugging Face token." "Hugging Face"; return 0 ;; esac
 	mkdir -p /etc/moraine
-	( umask 077; printf '%s\n' "$t" > "$HF_TOKEN_FILE" )
+	( umask 027; printf '%s\n' "$t" > "$HF_TOKEN_FILE"; chgrp moraine-dl "$HF_TOKEN_FILE" )
 	msg "Token saved." "Hugging Face"
 }
 
@@ -3517,18 +3564,16 @@ smaller ubatch, a smaller quant of the model, or a larger GTT pool." "llama-serv
 }
 
 change_password() {
-	local a b
-	a=$(d --insecure --title "Root password" --passwordbox \
-"New root password (used for SSH, the console and the admin web page):" 0 0) || return 0
-	[ ${#a} -ge 4 ] || { msg "Use at least 4 characters." "Password"; return 0; }
-	b=$(d --insecure --title "Root password" --passwordbox "Repeat the new password:" 0 0) || return 0
+	local a b err
+	a=$(d --insecure --title "Password" --passwordbox \
+"New password (at least 8 characters). It is the one for logging in, as
+\"moraine\" or \"root\", for doas and for the admin web page:" 0 0) || return 0
+	b=$(d --insecure --title "Password" --passwordbox "Repeat the new password:" 0 0) || return 0
 	[ "$a" = "$b" ] || { msg "The passwords did not match." "Password"; return 0; }
-	if printf 'root:%s\n' "$a" | chpasswd -c sha512 >/dev/null 2>&1; then
-		rm -f /etc/moraine/default-password
-		command -v moraine-admin-passwd >/dev/null && moraine-admin-passwd "$a"
-		msg "Root password changed." "Password"
+	if err=$(printf '%s\n' "$a" | /usr/libexec/moraine/set-password 2>&1); then
+		msg "Password changed." "Password"
 	else
-		msg "Changing the password failed." "Password"
+		msg "Not changed: $err" "Password"
 	fi
 }
 
@@ -3607,7 +3652,7 @@ system_menu() {
 		c=$(d --title "System" --cancel-label "Back" --menu \
 "Moraine $(sed -n 's/^VERSION_ID=//p' /etc/os-release), up $(awk '{ d = int($1 / 86400); h = int($1 % 86400 / 3600); m = int($1 % 3600 / 60); printf "%s%dh %dm", (d ? d "d " : ""), h, m }' /proc/uptime)" $(menu_dims 1 7 0) \
 			update "System update" \
-			passwd "Change the root password" \
+			passwd "Change the password" \
 			status "Status report" \
 			bench  "Benchmark the active profile" \
 			speed  "Drive read-speed test" \
@@ -3630,7 +3675,7 @@ main_menu() {
 	local choice pend
 	profile_migrate
 	if [ -e /etc/moraine/default-password ]; then
-		yesno "The root password is still the default (\"moraine\").
+		yesno "The password is still the default (\"moraine\").
 Anyone on your network can log in with it.
 
 Change it now?" "Default password" && change_password
@@ -3694,7 +3739,7 @@ cli_main() {
 		if [ "$(server_mode)" = swap ]; then
 			state_save; swap_activate "$2" >/dev/null
 		else
-			state_save; write_llama_conf
+			state_save; write_llama_conf || return 1
 			"$AUTOSTART" first
 			echo "$2" > "$ACTIVE_FILE"
 			cli_restart restart
@@ -3788,9 +3833,9 @@ cli_main() {
 [ -n "${BC250_SETUP_LIB:-}" ] && return 0
 if [ "$1" = cli ]; then
 	trap 'rm -rf "$TMP"' EXIT
-	[ "$(id -u)" = 0 ] || { echo "moraine-setup: run as root" >&2; exit 1; }
+	[ "$(id -u)" = 0 ] || { rm -rf "$TMP"; exec doas /usr/sbin/moraine-setup "$@"; }
 	shift; profile_migrate; cli_main "$@"; exit $?
 fi
-[ "$(id -u)" = 0 ] || { echo "moraine-setup: run as root" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { rm -rf "$TMP"; exec doas /usr/sbin/moraine-setup "$@"; }
 command -v dialog >/dev/null || { echo "moraine-setup: 'dialog' missing (apk add dialog)" >&2; exit 1; }
 main_menu

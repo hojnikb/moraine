@@ -7,6 +7,91 @@ overtaken by a newer one. The [README](README.md) describes how things work now.
 Downloads, and the releases before 0.3, are on the
 [releases page](https://github.com/hojnikb/moraine/releases).
 
+## 0.9.5 (27 December 2026)
+
+This one is about security. **Please update.** Thanks to the user who read the
+source and reported the first two; the other two turned up while looking.
+
+**What was wrong in 0.9.4 and older**
+
+- **The admin page took orders from strangers** (cross-site request forgery).
+  The browser sends the login along with every request, so any web page you had
+  open could make it post a form to the admin page: change settings, start a
+  download, set a new root password.
+- **A profile could run commands as root.** Profile files were shell scripts in
+  disguise. A quote or a line break in the right field ended up as a command,
+  and the checks on the fields looked at one line at a time, so a second line
+  walked right past them. Together with the first one, a web page could take
+  over the box.
+- **File names from Hugging Face could become scripts.** In the search on the
+  Models page, a file with a cleverly chosen name could run its own code in your
+  browser.
+- **Guessing the password was free.** As many tries as the network allowed.
+
+We know of nobody who used any of this, but nothing would have logged it
+either. If your box was reachable from outside your own network, flash it
+again instead of updating.
+
+**The admin page**
+
+- **You sign in now**, on a page instead of in the browser's grey box, as
+  `moraine` or `root`. The session ends after a day without a visit, at a
+  reboot, when the password changes, or with the new *Sign out* button.
+- **Every form carries a secret** that only the page itself knows, and requests
+  that come from another site are turned away at the door. So are attempts to
+  show the page inside another one.
+- **Wrong passwords are answered slowly**, one at a time for the whole network,
+  and after five of them that address has to wait: half a minute at first, up
+  to 15 minutes. Sign-ins and failures are in `/var/log/messages`.
+- **The default password only opens the page where you change it.** New
+  passwords need at least 8 characters, and changing one needs the old one.
+- **The web server lost its root rights.** It runs as `moraine-web` and can start
+  exactly one program, which checks who you are first.
+
+**Settings**
+
+- **Profiles are data.** They are read line by line, known names only, and never
+  executed. Every field refuses quotes, line breaks and everything else a shell
+  finds interesting: in the menus, on the admin page, and once more when a file
+  is written. That covers the server's own configuration and llama-swap's too.
+- Your existing profiles keep working. One with a forbidden character in a field
+  loses that field.
+
+**Not everything is root any more**
+
+- **Log in as `moraine`**, a normal user. `moraine-setup` asks for your password
+  and carries on; for everything else there is `doas COMMAND`. Looking at things
+  (`moraine-status`, `moraine-gpu-report`) and the emergency stop
+  (`moraine-llama-cancel`) don't ask.
+- **Fresh installs:** `moraine` / `moraine`, and root can only use SSH with a
+  key. **Updated boards:** `moraine` gets the password you already have, and
+  everything you are used to, root over SSH included, keeps working.
+- **Downloads, uploads, copies and vocabulary pruning** run as `moraine-dl`, or
+  as the owner of the folder they write to. The program that reads a model
+  file's header drops its rights as soon as the file is open, because a model
+  from the internet is a file from the internet.
+- Reading a model file's header is about ten times faster, so lists, profile
+  changes and swap mode with many profiles respond sooner.
+- An updated box no longer claims that its password is still the default one when
+  you changed it long ago.
+- The boot partition takes a file named `password` now (`root-password` still
+  works).
+- Still root, on purpose: the GPU governor, the GPU log, updates, and whatever
+  you change in the setup tool.
+
+**Newer parts**
+
+- llama.cpp b13734 (faster prompts for small importance-matrix quants on
+  Vulkan), QuarkStar `81eafcd` (recovers from thinking loops in every model,
+  fixes for coding agents), PreonStar `3e74650` (reads images up to twice as
+  fast when the vision part is streamed, JSON mode fixes), and Alpine's current
+  packages. Kernel, Mesa, llama.cpp-bc250, llama-swap and the governor have no
+  newer version.
+
+**Upgrading**: update from the admin page (*System*), then sign in again. The
+page that waits for the reboot is still the old one, so if it doesn't move on
+by itself, reload it.
+
 ## 0.9.4 (25 December 2026)
 
 - **"Start at boot: off" stays off.** Activating a profile, finishing the

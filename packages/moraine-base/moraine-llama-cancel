@@ -11,6 +11,7 @@
 # would make supervise-daemon respawn it. So: supervisor first, then the
 # server with SIGKILL (it only reads the model; the kernel frees its GPU
 # memory), then fix up OpenRC's state.
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-llama-cancel "$@"      # see /etc/doas.d/moraine.conf
 
 RUN=/run/moraine
 disable= quiet=

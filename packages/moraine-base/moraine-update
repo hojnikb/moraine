@@ -24,6 +24,7 @@
 # with the assets moraine-root.img.xz and SHA256SUMS. The checksum is
 # checked before anything is written; if /etc/moraine/update-key.pem exists,
 # SHA256SUMS must also carry a valid signature (SHA256SUMS.sig, openssl).
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-update "$@"      # see /etc/doas.d/moraine.conf
 set -u
 
 UPDATE_REPO=hojnikb/moraine
@@ -319,9 +320,19 @@ arm_trial() {   # slot version   (ESP mounted)
 }
 
 # User accounts (uid 1000 and up) from one /etc to another: passwd, shadow,
-# their groups and their memberships. Accounts that exist stay as they are.
+# their groups and their memberships. Accounts that exist stay as they are,
+# but for the password of "moraine", which every image brings, locked.
 merge_accounts() {   # from-etc to-etc
 	local u
+	u=$(grep '^moraine:' "$1/shadow")
+	if [ -n "$u" ] && grep -q '^moraine:' "$2/shadow"; then
+		( umask 077; awk -F: -v l="$u" '$1 == "moraine" { print l; next } { print }' "$2/shadow" > "$RUN/shadow.new" ) &&
+			cat "$RUN/shadow.new" > "$2/shadow"
+		rm -f "$RUN/shadow.new"
+	elif [ -z "$u" ] && [ -x /etc/init.d/moraine-accounts ]; then
+		# deleted here on purpose: stays deleted
+		sed -i '/^moraine:/d' "$2/passwd" "$2/shadow"
+	fi
 	awk -F: '$3 >= 1000 && $3 < 65000 { print $1 }' "$1/passwd" | while read -r u; do
 		case $u in ''|*[!A-Za-z0-9._-]*) continue ;; esac
 		grep -q "^$u:" "$2/passwd" && continue
@@ -398,7 +409,7 @@ carry_over() {
 	[ -d /root/.ssh ] && { mkdir -p "$n/root/.ssh"; cp -a /root/.ssh/. "$n/root/.ssh/"; }
 	merge_accounts /etc "$n/etc"
 	merge_fstab /etc/fstab "$n/etc/fstab"
-	# passwords: the root line
+	# passwords: the root line (moraine's: merge_accounts)
 	f=$(grep '^root:' /etc/shadow)
 	[ -n "$f" ] && sed -i "s|^root:.*|$f|" "$n/etc/shadow"
 	# services the user switched on or off (llama-server at boot)

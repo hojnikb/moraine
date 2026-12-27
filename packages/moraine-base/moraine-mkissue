@@ -35,6 +35,7 @@ addr=${ip:-no network yet}
 } | sed 's/\\/\\\\/g' > /etc/issue.new && mv -f /etc/issue.new /etc/issue
 {
 	printf '\n%s (%s, %s)\n' "$name" "$host" "$addr"
+	[ -e /etc/moraine/ssh-root-keys-only ] && printf '\n  Log in as moraine (root: SSH keys only).\n'
 	[ -n "$quip" ] && printf '\n  %s\n' "$quip"
 	printf '\n'
 } > /etc/issue.net.new && mv -f /etc/issue.net.new /etc/issue.net

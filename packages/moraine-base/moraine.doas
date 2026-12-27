@@ -1,0 +1,17 @@
+# Who may do what as root. The last matching line counts.
+
+# "moraine" (and anyone else in the group wheel), with their password
+permit persist :wheel
+
+# looking only, and the emergency stop: no password
+permit nopass :wheel as root cmd /usr/bin/moraine-status args
+permit nopass :wheel as root cmd /usr/sbin/moraine-gpu-report args
+permit nopass :wheel as root cmd /usr/sbin/moraine-llama-cancel args
+permit nopass :wheel as root cmd /usr/sbin/moraine-llama-cancel args --disable
+permit nopass :wheel as root cmd /usr/sbin/moraine-drives args list
+permit nopass :wheel as root cmd /usr/sbin/moraine-update args status
+permit nopass :wheel as root cmd /usr/sbin/moraine-update args log
+
+# The admin page's web server runs as moraine-web and may start one program.
+# That one asks for the password itself, and sees only these variables.
+permit nopass nolog setenv { REQUEST_METHOD QUERY_STRING CONTENT_LENGTH REMOTE_ADDR HTTP_HOST HTTP_COOKIE HTTP_ORIGIN HTTP_SEC_FETCH_SITE HTTP_X_MORAINE_TOKEN } moraine-web as root cmd /usr/libexec/moraine/admin-page args

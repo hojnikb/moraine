@@ -196,3 +196,14 @@ table.stack tr:has(th),table.stack th{display:none}
 .grid>[style*=span]{grid-column:1/-1!important}
 table.stack td.act{white-space:normal;padding-top:8px}
 }
+/* signing in and out */
+.out{margin:0 8px}.out button{width:100%}
+.door{display:grid;grid-template-columns:minmax(0,1fr);align-content:center;justify-items:center;gap:22px;min-height:100vh;padding:24px 16px;box-sizing:border-box}
+.door .side{position:static;height:auto;width:auto;padding:0;border:0;background:none;-webkit-backdrop-filter:none;backdrop-filter:none}
+.door .brand{font-size:1.5em}
+.door main{display:block;width:100%;max-width:400px;padding:0;margin:0}
+.door h1{margin:0 0 6px;font-size:1.35em}
+.door .card{padding:24px 26px}
+.door label{display:block;margin:12px 0 7px}
+.door .row{margin-top:18px}.door .row button{width:100%;min-height:44px}
+.door .quip{display:block;margin:20px 0 0}

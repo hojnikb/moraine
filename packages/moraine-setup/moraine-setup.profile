@@ -1,5 +1,5 @@
 # /etc/profile.d/moraine-setup.sh — offer the setup tool on first interactive login.
-if [ "$(id -u)" = 0 ] && [ -t 0 ] && [ -t 1 ] && [ -n "$PS1" ] && command -v moraine-setup >/dev/null; then
+if { [ "$(id -u)" = 0 ] || id -Gn | grep -qw wheel; } && [ -t 0 ] && [ -t 1 ] && [ -n "$PS1" ] && command -v moraine-setup >/dev/null; then
 	if [ ! -e /etc/moraine/setup.done ]; then
 		printf '\n  Moraine is not configured yet.\n'
 		printf '  Run the setup wizard now? [Y/n] '

@@ -2,7 +2,7 @@
 # disk layout (data partition, second system slot), A/B system updates
 # (moraine-update), UKI generation + kernel hook, module blacklist, status tool.
 pkgname=moraine-base
-pkgver=2.3
+pkgver=2.4
 pkgrel=0
 pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
 url="https://github.com/hojnikb/moraine"
@@ -11,6 +11,8 @@ license="MIT"
 # takes over /etc/init.d/llama-server from llama-cpp-vulkan; successor of bc250-base
 replaces="llama-cpp-vulkan bc250-base"
 depends="
+	doas
+	su-exec
 	e2fsprogs-extra
 	efi-mkuki
 	efibootmgr
@@ -23,6 +25,7 @@ depends="
 	sfdisk
 	systemd-efistub
 	"
+install="$pkgname.pre-install $pkgname.pre-upgrade"
 options="!check"
 source="
 	moraine-gtt.initd
@@ -31,6 +34,10 @@ source="
 	moraine-diskid.initd
 	moraine-espimport.initd
 	moraine-data.initd
+	moraine-accounts.initd
+	moraine.doas
+	check-password
+	set-password
 	moraine-update-boot.initd
 	moraine-automount.initd
 	moraine-storage.mdev
@@ -65,6 +72,10 @@ package() {
 	install -Dm755 "$srcdir"/moraine-diskid.initd "$pkgdir"/etc/init.d/moraine-diskid
 	install -Dm755 "$srcdir"/moraine-espimport.initd "$pkgdir"/etc/init.d/moraine-espimport
 	install -Dm755 "$srcdir"/moraine-data.initd "$pkgdir"/etc/init.d/moraine-data
+	install -Dm755 "$srcdir"/moraine-accounts.initd "$pkgdir"/etc/init.d/moraine-accounts
+	install -Dm600 "$srcdir"/moraine.doas "$pkgdir"/etc/doas.d/moraine.conf
+	install -Dm700 "$srcdir"/check-password "$pkgdir"/usr/libexec/moraine/check-password
+	install -Dm700 "$srcdir"/set-password "$pkgdir"/usr/libexec/moraine/set-password
 	install -Dm755 "$srcdir"/moraine-update-boot.initd "$pkgdir"/etc/init.d/moraine-update-boot
 	install -Dm755 "$srcdir"/moraine-automount.initd "$pkgdir"/etc/init.d/moraine-automount
 	install -Dm755 "$srcdir"/moraine-storage.mdev "$pkgdir"/lib/mdev/moraine-storage
@@ -88,6 +99,12 @@ package() {
 	install -Dm755 "$srcdir"/llama-run "$pkgdir"/usr/libexec/moraine/llama-run
 	install -Dm755 "$srcdir"/llama-autostart "$pkgdir"/usr/libexec/moraine/llama-autostart
 	install -Dm755 "$srcdir"/moraine-llama-cancel "$pkgdir"/usr/sbin/moraine-llama-cancel
+	# "ssh box moraine-update" gives a normal user a PATH without sbin
+	local c
+	for c in moraine-update moraine-drives moraine-llama-cancel moraine-gpu-report; do
+		mkdir -p "$pkgdir"/usr/bin
+		ln -s ../sbin/$c "$pkgdir"/usr/bin/$c
+	done
 	install -Dm755 "$srcdir"/50-moraine-uki.hook "$pkgdir"/etc/kernel-hooks.d/50-moraine-uki.hook
 	install -Dm644 "$srcdir"/moraine-blacklist.conf "$pkgdir"/etc/modprobe.d/moraine-blacklist.conf
 	install -Dm644 "$srcdir"/90-moraine.sysctl "$pkgdir"/etc/sysctl.d/90-moraine.conf

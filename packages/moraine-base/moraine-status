@@ -1,5 +1,6 @@
 #!/bin/sh
 # Quick health view of the Moraine.
+[ "$(id -u)" = 0 ] || exec doas /usr/bin/moraine-status "$@"      # see /etc/doas.d/moraine.conf
 
 mib() { awk -v b="$1" 'BEGIN { printf "%d MiB", b / 1048576 }'; }
 

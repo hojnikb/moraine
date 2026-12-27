@@ -1,0 +1,11 @@
+#!/bin/sh
+# Accounts for the parts that don't need root:
+#   moraine-dl    downloads, copies, uploads and vocabulary pruning
+#   moraine-web   the admin page's web server
+# Fixed ids: files on the data partition outlive a system slot.
+for u in moraine-dl:901 moraine-web:902; do
+	id=${u#*:} u=${u%:*}
+	addgroup -S -g $id $u 2>/dev/null
+	adduser -S -D -H -h /var/empty -s /sbin/nologin -u $id -G $u -g $u $u 2>/dev/null
+done
+exit 0

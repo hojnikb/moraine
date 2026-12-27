@@ -20,6 +20,7 @@
 #
 # Settings: /etc/moraine/drives.conf (kept across system updates)
 #   AUTOMOUNT=yes|no    rw=UUID    off=UUID
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-drives "$@"      # see /etc/doas.d/moraine.conf
 CONF=/etc/moraine/drives.conf
 LOCK=/run/moraine/drives.lock
 FINDER=/usr/libexec/moraine/moraine-find-models

@@ -1,0 +1,188 @@
+#!/bin/sh
+# Moraine admin page: the gate. Runs as root for every request, started by
+# the web server (user moraine-web) through doas. Everything before the
+# session check below is all that a stranger on the network can reach, so
+# this file is short and uses nothing but its own lines. The pages are in
+# admin-main, which is only read once somebody is signed in.
+#
+#   Signing in   as moraine, root, or any account in the group wheel, with
+#                its password. Wrong ones are answered one at a time and
+#                slowly, and after five an address has to wait.
+#   Session      a random cookie; /run/moraine/web/s holds its SHA-256, the
+#                user, the address it belongs to and the form token. It ends
+#                after a day without a request, at a reboot, by signing out
+#                or when the password changes.
+#   Form token   every POST must carry it. The page puts it into its own
+#                forms; other web sites can send a form here with the
+#                visitor's cookie, but they can't read the token.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+set -f
+MAIN=/usr/libexec/moraine/admin-main
+RUN=/run/moraine/web
+SELF=/cgi-bin/admin
+IDLE=1440            # minutes
+MAXBODY=65536        # a form; uploads come in slices, with the token in a header
+
+# Not for other sites' frames, no scripts or forms to elsewhere
+SEC="X-Frame-Options: DENY\\r\\nX-Content-Type-Options: nosniff\\r\\nReferrer-Policy: same-origin\\r\\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' https://huggingface.co; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\\r\\n"
+
+say() {   # status type body [extra-header-lines]
+	printf "HTTP/1.1 %s\\r\\nContent-Type: %s\\r\\nCache-Control: no-store\\r\\n$SEC%b\\r\\n" "$1" "$2" "$4"
+	printf '%s\n' "$3"
+	exit 0
+}
+go() {   # query [extra-header-lines]
+	printf "HTTP/1.1 303 See Other\\r\\nLocation: %s%s\\r\\nCache-Control: no-store\\r\\n%bContent-Length: 0\\r\\n\\r\\n" "$SELF" "$1" "$2"
+	exit 0
+}
+html() { printf %s "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g; s/'"'"'/\&#39;/g'; }
+# One field of a form. Backslashes are data; %XX is the only escape.
+urldecode() { printf '%b' "$(printf %s "$1" | sed 's/\\/\\\\/g; s/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')"; }
+field() { urldecode "$(printf '%s' "$1" | tr '&' '\n' | sed -n "s/^$2=//p" | head -n1)"; }
+random() { od -An -v -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+sha() { printf %s "$1" | sha256sum | cut -d' ' -f1; }
+hex64() { case $1 in *[!0-9a-f]*) return 1 ;; esac; [ ${#1} = 64 ]; }
+
+mkdir -p "$RUN/s" "$RUN/f"
+IP=$(printf %s "$REMOTE_ADDR" | tr -cd '0-9A-Fa-f.:')
+case ${CONTENT_LENGTH:-0} in *[!0-9]*|??????????*) say "400 Bad Request" text/plain "Bad length" ;; esac
+case $REQUEST_METHOD in GET|HEAD|POST) ;; *) say "405 Method Not Allowed" text/plain "Not that" ;; esac
+UPLOAD=; case "&$QUERY_STRING" in *'&action=upload-'*) UPLOAD=1 ;; esac
+
+# A browser says where a request comes from: nothing is taken from other
+# sites (the token below is what this rests on; this is a second lock).
+if [ "$REQUEST_METHOD" = POST ]; then
+	case $HTTP_SEC_FETCH_SITE in ''|same-origin|none) ;; *) say "403 Forbidden" text/plain "This request came from another web site." ;; esac
+	case $HTTP_ORIGIN in ''|"http://$HTTP_HOST"|"https://$HTTP_HOST") ;; *) say "403 Forbidden" text/plain "This request came from another web site." ;; esac
+fi
+
+# ------------------------------------------------------------- session ---
+SID=$(printf %s "$HTTP_COOKIE" | tr ';' '\n' | sed -n 's/^ *moraine_session=//p' | head -n1)
+SFILE= USER_IN= TOKEN=
+if hex64 "$SID"; then
+	SFILE=$RUN/s/$(sha "$SID")
+	if [ -f "$SFILE" ] && [ -z "$(find "$SFILE" -mmin +$IDLE)" ]; then
+		{ read -r USER_IN; read -r sip; read -r TOKEN; } < "$SFILE"
+		if [ "$sip" = "$IP" ] && hex64 "$TOKEN"; then touch "$SFILE"; else USER_IN= TOKEN=; fi
+	fi
+fi
+SID=
+
+theme() { t=$(sed -n 's/^THEME=//p' /etc/moraine/admin-theme 2>/dev/null | head -n1); case $t in ''|*[!a-z]*) echo auto ;; *) echo "$t" ;; esac; }
+door() {   # title text error form-body   (the pages outside: sign in, first password)
+	say "200 OK" "text/html; charset=utf-8" "<!DOCTYPE html>
+<html lang=\"en\" data-theme=\"$(theme)\"><head><meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>$1 - Moraine</title><link rel=\"stylesheet\" href=\"/ui.css\"></head><body class=\"door\">
+<header class=\"side\"><span class=\"brand\"><span>Moraine<small>on $(html "$(hostname)")</small></span></span></header>
+<main><section class=\"card\"><h1>$1</h1><p class=\"hint\">$2</p>
+$( [ -n "$3" ] && printf '<div class="msg err" role="alert">%s</div>' "$(html "$3")")
+<form method=\"post\" action=\"$SELF\">$4</form>
+<p class=\"quip\">$(html "$(head -c 300 /run/moraine/quip 2>/dev/null)")</p></section></main></body></html>"
+}
+sign_in() {   # error
+	local d=root p
+	grep -q '^moraine:' /etc/passwd && d=moraine
+	# where to go afterwards: a page name, nothing else
+	p=$(field "${BODY:-$QUERY_STRING}" page); case $p in *[!a-z]*) p= ;; esac
+	door "Sign in" "The same login as for SSH and the console." "$1" \
+"<input type=\"hidden\" name=\"action\" value=\"sign-in\"><input type=\"hidden\" name=\"page\" value=\"$p\">
+<label for=\"user\">User</label><input type=\"text\" id=\"user\" name=\"user\" value=\"$d\" autocomplete=\"username\" autocapitalize=\"none\" spellcheck=\"false\">
+<label for=\"pw\">Password</label><input type=\"password\" id=\"pw\" name=\"pw\" autocomplete=\"current-password\" autofocus>
+<div class=\"row\"><button class=\"p\">Sign in</button></div>"
+}
+
+BODY=
+if [ "$REQUEST_METHOD" = POST ] && [ -z "$UPLOAD" ]; then
+	[ "${CONTENT_LENGTH:-0}" -le $MAXBODY ] || say "413 Content Too Large" text/plain "Too much of a form."
+	BODY=$(head -c "${CONTENT_LENGTH:-0}")
+fi
+
+may_sign_in() {   # user: root or in wheel, and nothing that isn't a name
+	case $1 in ''|-*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+	[ "$1" = root ] || id -Gn "$1" 2>/dev/null | tr ' ' '\n' | grep -qx wheel
+}
+if [ -z "$USER_IN" ]; then
+	# signed out
+	if [ "$REQUEST_METHOD" = POST ] && [ -z "$UPLOAD" ] && [ "$(field "$BODY" action)" = sign-in ]; then
+		f=$RUN/f/$(printf %s "$IP" | tr ':' '_')
+		# one attempt at a time, for everybody: guessing from many
+		# addresses is no faster than from one
+		exec 9> "$RUN/lock"
+		i=0
+		until flock -n 9; do
+			i=$((i + 1)); [ $i -gt 60 ] && sign_in "Busy: too many sign-ins at once. Try again in a moment."
+			sleep 0.3
+		done
+		find "$RUN/f" -type f -mmin +60 -delete
+		find "$RUN/s" -type f -mmin +$IDLE -delete
+		n=0 last=0 i=; [ -f "$f" ] && read -r n last < "$f"
+		now=$(cut -d. -f1 /proc/uptime)
+		if [ "$n" -ge 5 ]; then
+			w=30 i=5; while [ $i -lt "$n" ] && [ $w -lt 900 ]; do w=$((w * 2)) i=$((i + 1)); done
+			[ $((now - last)) -lt $w ] && sign_in "Too many wrong passwords from this address. Try again in $(( (w - now + last + 59) / 60 )) min, or use the console."
+		fi
+		u=$(field "$BODY" user)
+		may_sign_in "$u" || u=
+		if field "$BODY" pw | /usr/libexec/moraine/check-password "${u:-.}" && [ -n "$u" ]; then
+			rm -f "$f"
+			SID=$(random) TOKEN=$(random)
+			hex64 "$SID" && hex64 "$TOKEN" || sign_in "No random numbers. Try again."
+			printf '%s\n%s\n%s\n' "$u" "$IP" "$TOKEN" > "$RUN/s/$(sha "$SID")"
+			logger -t moraine-admin "$u signed in from $IP"
+			p=$(field "$BODY" page); case $p in *[!a-z]*) p= ;; esac
+			go "${p:+?page=$p}" "Set-Cookie: moraine_session=$SID; Path=$SELF; HttpOnly; SameSite=Strict\\r\\n"
+		fi
+		echo "$((n + 1)) $now" > "$f"
+		logger -t moraine-admin "wrong password from $IP (try $((n + 1)))"
+		sleep 1
+		sign_in "Wrong user or password."
+	fi
+	case "&$QUERY_STRING" in
+	*'&api=ping'*)       # the page asks this while it waits for a reboot
+		say "200 OK" application/json "{\"boot\":\"$(cat /proc/sys/kernel/random/boot_id)\",\"version\":\"\",\"slot\":\"\"}" ;;
+	*'&api='*) say "401 Unauthorized" application/json "{}" ;;
+	esac
+	[ -n "$UPLOAD" ] && say "401 Unauthorized" text/plain "Signed out. Reload the page and sign in."
+	[ "$REQUEST_METHOD" = POST ] && sign_in "You were signed out, so nothing was changed. Sign in and do it again."
+	sign_in ""
+fi
+
+# signed in: every change needs the token
+if [ "$REQUEST_METHOD" = POST ]; then
+	if [ -n "$UPLOAD" ]; then t=$HTTP_X_MORAINE_TOKEN; else t=$(field "$BODY" csrf); fi
+	[ "$t" = "$TOKEN" ] || say "403 Forbidden" text/plain "This form is out of date or did not come from the admin page. Nothing was changed. Go back, reload the page and try again."
+	if [ -z "$UPLOAD" ] && [ "$(field "$BODY" action)" = sign-out ]; then
+		rm -f "$SFILE"
+		go "" "Set-Cookie: moraine_session=; Path=$SELF; HttpOnly; SameSite=Strict; Max-Age=0\\r\\n"
+	fi
+fi
+
+# The password everybody knows: a new one first, then the rest
+if [ -e /etc/moraine/default-password ]; then
+	err=
+	case "&$QUERY_STRING" in *'&api='*|*'&action='*) say "403 Forbidden" application/json "{}" ;; esac
+	if [ "$REQUEST_METHOD" = POST ] && [ "$(field "$BODY" action)" = first-password ]; then
+		a=$(field "$BODY" pw1)
+		if [ "$a" != "$(field "$BODY" pw2)" ]; then err="The two passwords are not the same."
+		elif [ "$a" = moraine ]; then err="That is the one everybody knows."
+		elif err=$(printf '%s\n' "$a" | KEEP_SESSION=${SFILE##*/} /usr/libexec/moraine/set-password 2>&1); then
+			go "?msg=Password+changed,+for+SSH,+the+console+and+this+page"
+		else err="Not changed: $err"; fi
+	fi
+	door "Choose a password" "This box still has the password it was born with, and so has every other one. The new one is for this page, SSH and the console." "$err" \
+"<input type=\"hidden\" name=\"action\" value=\"first-password\"><input type=\"hidden\" name=\"csrf\" value=\"$TOKEN\">
+<input type=\"text\" name=\"user\" value=\"$(html "$USER_IN")\" autocomplete=\"username\" hidden>
+<label for=\"pw1\">New password (at least 8 characters)</label><input type=\"password\" id=\"pw1\" name=\"pw1\" minlength=\"8\" required autocomplete=\"new-password\" autofocus>
+<label for=\"pw2\">Again</label><input type=\"password\" id=\"pw2\" name=\"pw2\" minlength=\"8\" required autocomplete=\"new-password\">
+<div class=\"row\"><button class=\"p\">Change it</button></div>"
+fi
+
+# The pages. On the way out: the headers above, and the token in every form
+# (also in the ones that scripts on the page put together).
+set +f; umask 022
+export -n HTTP_COOKIE 2>/dev/null; unset HTTP_COOKIE HTTP_X_MORAINE_TOKEN
+KEEP_SESSION=${SFILE##*/}
+( . $MAIN ) | sed "1,/^\\r\$/ s/^\\r\$/$(printf '%s' "$SEC" | sed 's/[&/]/\\&/g')\\r/
+s#<form [^>]*method=\"post\"[^>]*>#&<input type=\"hidden\" name=\"csrf\" value=\"$TOKEN\">#g"

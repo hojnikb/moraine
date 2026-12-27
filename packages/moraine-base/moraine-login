@@ -26,9 +26,6 @@ case $hash in
 	'$6$'*|'$5$'*|'$1$'*) ;;
 	*) exec /bin/login "$user" ;;        # locked / no password / other scheme
 esac
-algo=$(echo "$hash" | cut -d'$' -f2); salt=$(echo "$hash" | cut -d'$' -f3)
-case $algo in 6) m=sha512 ;; 5) m=sha256 ;; 1) m=md5 ;; esac
-
 tries=0
 while [ $tries -lt 3 ]; do
 	printf 'Password: '
@@ -36,7 +33,7 @@ while [ $tries -lt 3 ]; do
 	IFS= read -r pw
 	stty echo 2>/dev/null
 	echo
-	if [ "$(cryptpw -m "$m" -S "$salt" "$pw" 2>/dev/null)" = "$hash" ]; then
+	if printf '%s\n' "$pw" | /usr/libexec/moraine/check-password "$user"; then
 		pw=
 		exec /bin/login -f "$user"
 	fi

@@ -7,6 +7,15 @@
 #                                       folder) from another drive to /models
 # moraine-download check-dir DIR     -> resolved directory, or an error
 # moraine-download list-dirs         -> suggested download folders
+# moraine-download cancel NAME       -> stop the job writing NAME
+# moraine-download -d DIR put-init NAME | put-chunk NAME OFFSET LENGTH
+#                       | put-done NAME | put-abort NAME
+#                                    -> the admin page's uploads (stdin)
+#
+# Started by root, the work is done by the user moraine-dl, who can write
+# to /models and has no other rights. For a folder that belongs to someone
+# (a home, a disk with its own users) it is done as that owner. Only for
+# folders that nobody but root can write to does it stay root.
 #
 # Download a file into /models (or DIR) in the background. GGUF models
 # get all shards of a split model and a validity check. Used by both
@@ -33,6 +42,7 @@
 
 MODELS=/srv/models
 DL=/run/moraine/dl
+WORKER=moraine-dl
 TOKEN_FILE=/etc/moraine/hf-token
 INFO=/usr/libexec/moraine/moraine-gguf-info
 
@@ -49,12 +59,47 @@ dest_resolve() {   # dir -> resolved dir on stdout, or error on stderr
 		/srv/*|/media/?*/*|/mnt/?*/*|/root/*|/home/?*/*) ;;
 		*) echo "downloads may only go to /models, /srv, /media, /mnt, /root or /home: $d" >&2; return 1 ;;
 	esac
-	# writable (and not a read-only mount)?
-	if ! ( : > "$d/.moraine-write-test" ) 2>/dev/null; then
-		echo "folder is not writable (read-only drive?): $d" >&2; return 1
-	fi
-	rm -f "$d/.moraine-write-test"
+	# writable (and not a read-only mount)? mktemp never follows a link
+	# someone may have put there
+	local t
+	t=$(mktemp "$d/.moraine-write-test.XXXXXX" 2>/dev/null) ||
+		{ echo "folder is not writable (read-only drive?): $d" >&2; return 1; }
+	rm -f "$t"
 	echo "$d"
+}
+
+# Is there a running job for NAME? Sets pid. The state files belong to the
+# worker, so what they say is checked against the process.
+job_running() {
+	pid=$(sed -n 's/^pid=//p' "$DL/$1.state" 2>/dev/null | head -n1)
+	case $pid in ''|*[!0-9]*|1) return 1 ;; esac
+	tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q '/moraine-download '
+}
+
+# Give up root for the job (see above): run this script again as the user
+# who may write to the target folder. "$@" = the original arguments.
+drop_root() {   # target-dir source-or-empty name args...
+	[ "$(id -u)" = 0 ] && [ -z "$MORAINE_DL_AS" ] || return 0
+	local dir=$1 src=$2 name=$3 u as=root
+	shift 3
+	mkdir -p "$DL"; chgrp $WORKER "$DL"; chmod 2770 "$DL"
+	# leftovers of a job that ran as root, or as another user
+	rm -f "$DL/$name.state" "$DL/$name.hdr" "$DL/$name.out" "$DL/$name.prune" "$DL/$name.files"
+	if su-exec $WORKER test -w "$dir" -a \( -z "$src" -o -r "$src" \); then as=$WORKER
+	else
+		# the folder's owner, or for a copy from a private home the owner of
+		# the source
+		for u in "$(stat -c %u "$dir")" "$( [ -n "$src" ] && stat -L -c %u "$src")"; do
+			case $u in ''|0) continue ;; esac
+			su-exec "$u:$WORKER" test -w "$dir" -a \( -z "$src" -o -r "$src" \) && { as="$u:$WORKER"; break; }
+		done
+	fi
+	export MORAINE_DL_AS=$as
+	[ $as = root ] && return 0
+	# a partial file from before goes on under the new owner
+	find "$dir" -maxdepth 1 -type f -name "${name%-00001-of-*}*.part" -exec chown -h "$as" {} + 2>/dev/null
+	[ -d "$dir/$name.download" ] && [ ! -L "$dir/$name.download" ] && chown -hR "$as" "$dir/$name.download" 2>/dev/null
+	exec su-exec "$as" "$0" "$@"
 }
 
 pretty_dir() { case $1 in "$MODELS") echo /models ;; "$MODELS"/*) echo "/models${1#"$MODELS"}" ;; *) echo "$1" ;; esac; }
@@ -73,7 +118,35 @@ list-dirs)
 		find /home -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort
 	} | while read -r d; do dest_resolve "$d" 2>/dev/null; done | awk '!seen[$0]++'
 	exit 0 ;;
+cancel)
+	case $2 in ''|.*|*[!A-Za-z0-9._+-]*) die "bad file name: $2" ;; esac
+	job_running "$2" && kill "$pid"
+	exit 0 ;;
 esac
+umask 022
+
+# ------------------------------------------------------------ uploads ---
+# The admin page sends files in slices; each is written at its offset into
+# NAME.part. Finishing touches (checks, the final name) are in put-done.
+if [ "$1" = -d ]; then case $3 in put-*)
+	name=$4 dir=$(dest_resolve "$2") || exit 64
+	case $name in ''|.*|*[!A-Za-z0-9._+-]*) die "bad file name: $name" ;; esac
+	drop_root "$dir" "" "$name" "$@"
+	part=$dir/$name.part
+	case $3 in
+	put-init) rm -f "$part"; : > "$part" ;;
+	put-chunk)
+		case $5$6 in ''|*[!0-9]*) die "bad offset" ;; esac
+		[ -f "$part" ] && [ ! -L "$part" ] || die "upload not started"
+		head -c "$6" | dd of="$part" bs=1M seek=$(($5 / 1048576)) conv=notrunc 2>/dev/null ;;
+	put-done)
+		mv -f "$part" "$dir/$name" || exit 1
+		case $dir/ in "$MODELS"/*) chmod 666 "$dir/$name" ;; *) chmod 644 "$dir/$name" ;; esac ;;
+	put-abort) rm -f "$part" ;;
+	*) die "unknown command: $3" ;;
+	esac
+	exit ;;
+esac; fi
 
 # ------------------------------------------------------------- prune ----
 if [ "$1" = prune ]; then
@@ -88,6 +161,7 @@ if [ "$1" = prune ]; then
 	base=$(basename "$src"); base=${base%.*}
 	name="$base-vocab-$policy.gguf"
 	case $name in *[!A-Za-z0-9._+-]*|.*) die "bad file name: $name" ;; esac
+	drop_root "$DIR" "$src" "$name" "$@"
 	mkdir -p "$DL"
 	SHOWDIR=$(pretty_dir "$DIR")
 	state="$DL/$name.state" prog="$DL/$name.prune"
@@ -153,6 +227,7 @@ if [ "$1" = copy ]; then
 	name=$(basename "$src")
 	case $name in *[!A-Za-z0-9._+-]*|.*|'') die "bad file name: $name" ;; esac
 	case $(readlink -f "$src") in "$MODELS"/*) die "$name is in /models already" ;; esac
+	drop_root "$DIR" "$src" "$name" "$@"
 	mkdir -p "$DL"
 	state="$DL/$name.state" started=$(date +%s) have=0 rate=0 eta= total=0 status=starting message= cpid=
 	setstate() {
@@ -202,6 +277,12 @@ if [ "$1" = copy ]; then
 fi
 
 DIR=$MODELS
+ALL=
+for a in "$@"; do
+	# kept for drop_root; every argument is checked below before it runs
+	case $a in *[[:cntrl:]\ ]*) die "bad argument" ;; esac
+	ALL="$ALL $a"
+done
 if [ "$1" = -d ]; then
 	DIR=$(dest_resolve "$2") || exit 64
 	shift 2
@@ -246,6 +327,7 @@ url)
 esac
 case $name in ''|*[!A-Za-z0-9._+-]*|.*) die "bad file name: $name" ;; esac
 [ ${#name} -le 200 ] || die "file name too long"
+set -f; drop_root "$DIR" "" "$name" $ALL; set +f
 is_gguf=; case $name in *.gguf|*.GGUF) is_gguf=1 ;; esac
 case $total in ''|*[!0-9]*) total=0 ;; esac
 given_total=$total

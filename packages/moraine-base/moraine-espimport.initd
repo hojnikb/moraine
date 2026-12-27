@@ -2,9 +2,10 @@
 # Pick up settings dropped onto the FAT boot partition (readable/writable
 # from any OS), so a freshly flashed stick can be configured from a laptop:
 #
-#   <ESP>/moraine/authorized_keys     -> /root/.ssh/authorized_keys (in addition to password login)
+#   <ESP>/moraine/authorized_keys     -> SSH keys for moraine and root (in addition to password login)
 #   <ESP>/moraine/llama-server.conf   -> /etc/conf.d/llama-server
-#   <ESP>/moraine/root-password       -> root password (file is deleted after)
+#   <ESP>/moraine/password            -> the password (file is deleted after; until
+#                                      0.9.4 it was called root-password)
 #   <ESP>/moraine/skip-llama          -> don't start llama-server this boot (safe
 #                                      mode, e.g. after a bad setting;
 #                                      file is deleted after)
@@ -15,7 +16,7 @@ description="Import SSH keys / llama-server config from the boot partition"
 
 depend() {
 	need localmount
-	after moraine-growroot
+	after moraine-growroot moraine-data moraine-accounts
 	before dropbear llama-server
 }
 
@@ -32,6 +33,13 @@ start() {
 		mkdir -p /root/.ssh && chmod 700 /root/.ssh
 		tr -d '\r' < "$dir/authorized_keys" > /root/.ssh/authorized_keys
 		chmod 600 /root/.ssh/authorized_keys
+		if [ -d /home/moraine ]; then
+			# as moraine, so that a link in there leads nowhere special
+			su-exec moraine:moraine sh -c 'umask 077; cd /home/moraine &&
+				mkdir -p .ssh && cat > .ssh/authorized_keys &&
+				chmod 700 .ssh && chmod 600 .ssh/authorized_keys' \
+				< /root/.ssh/authorized_keys 2>/dev/null
+		fi
 		changed="$changed ssh-keys"
 	fi
 	if [ -s "$dir/llama-server.conf" ]; then
@@ -43,16 +51,14 @@ start() {
 		grep -q '^LLAMA_MODEL="[^"]' /etc/conf.d/llama-server &&
 			/usr/libexec/moraine/llama-autostart first
 	fi
-	if [ -s "$dir/root-password" ]; then
-		local pw
-		pw=$(head -n1 "$dir/root-password" | tr -d '\r')
-		if printf 'root:%s\n' "$pw" | chpasswd -c sha512; then
-			rm -f "$dir/root-password" /etc/moraine/default-password
-			changed="$changed root-password"
-			# the admin web page uses the same password
-			command -v moraine-admin-passwd >/dev/null && moraine-admin-passwd "$pw"
+	local f
+	for f in "$dir/password" "$dir/password.txt" "$dir/root-password" "$dir/root-password.txt"; do
+		[ -s "$f" ] || continue
+		if head -n1 "$f" | tr -d '\r' | /usr/libexec/moraine/set-password --short-ok; then
+			rm -f "$f"
+			changed="$changed password"
 		fi
-	fi
+	done
 
 	if [ -e "$dir/skip-llama" ] || [ -e "$dir/skip-llama.txt" ]; then
 		mkdir -p /run/moraine && : > /run/moraine/skip-llama
@@ -63,8 +69,10 @@ start() {
 	[ -n "$mounted" ] && umount "$mnt"
 	[ -n "$changed" ] && einfo "imported from ESP:$changed"
 
-	# SSH password login stays enabled; keys work in addition. The banner
-	# (/etc/issue.net, with a quip) is shown before the password prompt.
-	echo 'DROPBEAR_OPTS="-b /etc/issue.net"' > /etc/conf.d/dropbear
+	# SSH password login stays enabled; keys work in addition. For root only
+	# on systems updated from 0.9.4 or older, which have always had it: fresh
+	# installs log in as moraine (-g: no password logins for root). The
+	# banner (/etc/issue.net, with a quip) is shown before the prompt.
+	echo "DROPBEAR_OPTS=\"-b /etc/issue.net$( [ -e /etc/moraine/ssh-root-keys-only ] && echo ' -g')\"" > /etc/conf.d/dropbear
 	return 0
 }

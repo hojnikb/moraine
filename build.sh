@@ -238,30 +238,41 @@ write_generated_config() {
 
 		Files in this folder are applied on every boot:
 
-		  authorized_keys     SSH public keys for root (one per line),
-		                      in addition to password login.
-		  root-password       One line, the new root password. Applied once
-		                      and then deleted from this partition.
+		  authorized_keys     SSH public keys, one per line, for the users
+		                      moraine and root, in addition to password login.
+		  password            One line, the new password (moraine and root).
+		                      Applied once and then deleted from this partition.
 		  llama-server.conf   Replaces /etc/conf.d/llama-server. Start from
 		                      llama-server.conf.example (rename it).
 		  skip-llama          Empty file: don't start the LLM server on the
 		                      next boot (safe mode after a bad setting).
 		                      Removed after use.
 
-		Default login (console and SSH):  root / moraine
-		moraine-setup asks you to change it on first login. You can also set
-		it here with root-password, and add SSH keys with authorized_keys.
+		Default login (console, SSH and admin page):  moraine / moraine
+		You are asked to change it. You can also set it here with the file
+		"password", and add SSH keys with authorized_keys. "moraine" is a
+		normal user; "doas COMMAND" runs a command as root.
 
 		Models go on the Linux partition, default path:
 		  /models   (or any other drive: they are mounted and searched for models)
-		e.g.  scp model.gguf root@moraine:/models/
+		e.g.  scp model.gguf moraine@moraine:/models/
 		Then log in and pick it in moraine-setup; the LLM server stays off
 		until a model is chosen.
 
 		API:    http://<box>:8080/v1   (OpenAI compatible)
-		Admin:  http://<box>:8081/     (login root / the root password)
-		Status: ssh root@<box> moraine-status
+		Admin:  http://<box>:8081/     (the same login)
+		Status: ssh moraine@<box> moraine-status
 	EOF
+
+	# The account to log in with: a normal user in the group wheel (doas).
+	# Its uid is below 1000, out of the way of accounts carried over by an
+	# update. It is shipped locked; at boot moraine-accounts gives it root's
+	# password, whichever that is by then.
+	chroot "$T" /usr/sbin/addgroup -g 900 moraine
+	chroot "$T" /usr/sbin/adduser -D -H -u 900 -G moraine -g "Moraine" -h /home/moraine -s /bin/ash moraine
+	local g
+	for g in wheel video; do chroot "$T" /usr/sbin/addgroup moraine $g; done
+	sed -i 's/^moraine:[^:]*:/moraine:!:/' "$T/etc/shadow"
 
 	# Root access: SSH keys and/or password.
 	mkdir -p "$T/root/.ssh" && chmod 700 "$T/root/.ssh"
@@ -275,8 +286,6 @@ write_generated_config() {
 		printf 'root:%s\n' "$ROOT_PASSWORD" | chroot "$T" /usr/sbin/chpasswd -c sha512
 		# moraine-setup nags until the shipped default is changed.
 		if [ "$ROOT_PASSWORD" = moraine ]; then : > "$T/etc/moraine/default-password"; fi
-		# admin web page: same login (root + this password)
-		chroot "$T" /usr/sbin/moraine-admin-passwd "$ROOT_PASSWORD"
 	else
 		# '*' = no valid password (key login only)
 		sed -i 's/^root:[^:]*:/root:*:/' "$T/etc/shadow"
@@ -296,7 +305,7 @@ enable_services() {
 	rm -rf "$T/etc/runlevels"
 	add sysinit  devfs dmesg moraine-gtt mdev hwdrivers
 	add boot     modules sysctl hostname bootmisc syslog root fsck localmount \
-	             seedrng networking moraine-diskid moraine-growroot moraine-data moraine-espimport
+	             seedrng networking moraine-diskid moraine-growroot moraine-data moraine-accounts moraine-espimport
 	add default  ntpd dropbear cyan-skillfish-governor-smu moraine-gpulog moraine-admin moraine-issue moraine-automount moraine-update-boot
 	# llama-server only starts at boot once a model is configured
 	# (moraine-setup enables it when you save a model).

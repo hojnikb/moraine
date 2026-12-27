@@ -1,0 +1,52 @@
+#!/sbin/openrc-run
+# The account "moraine": the one to log in with, since 0.9.5. It is in the
+# group wheel, so it can do everything with "doas" and its password.
+#
+# The image ships it locked, so there is no known password anywhere until
+# this service has run. It gives a locked "moraine" the password hash of
+# root: on a fresh install that is the default one (which the setup tool and
+# the admin page make you change), on a system updated from 0.9.4 the
+# password its owner chose long ago.
+
+description="Set up the account to log in with"
+
+depend() {
+	need localmount
+	after moraine-data moraine-growroot
+	before moraine-espimport dropbear moraine-admin
+}
+
+start() {
+	local home=/home/moraine hash uid new= f
+	umask 077
+	uid=$(awk -F: '$1 == "moraine" { print $3 }' /etc/passwd)
+	if [ -n "$uid" ]; then
+		if [ "$(awk -F: '$1 == "moraine" { print $2 }' /etc/shadow)" = '!' ]; then
+			hash=$(awk -F: '$1 == "root" { print $2 }' /etc/shadow)
+			case $hash in
+			'$'*)	awk -F: -v OFS=: -v h="$hash" '$1 == "moraine" { $2 = h } { print }' /etc/shadow > /etc/shadow.moraine
+				[ -s /etc/shadow.moraine ] && cat /etc/shadow.moraine > /etc/shadow
+				rm -f /etc/shadow.moraine ;;
+			esac
+		fi
+		[ -d $home ] || { mkdir -p $home; chmod 755 /home; chmod 750 $home; new=1; }
+		# (an account somebody made with this name before had another uid)
+		[ "$(stat -c %u $home)" = "$uid" ] || { chown -hR moraine:moraine $home; new=1; }
+		# whoever could log in as root with a key can do so as moraine
+		if [ -n "$new" ] && [ -s /root/.ssh/authorized_keys ] && [ ! -e $home/.ssh/authorized_keys ]; then
+			su-exec moraine:moraine sh -c "cd $home &&"' mkdir -p .ssh &&
+				cat > .ssh/authorized_keys && chmod 700 .ssh &&
+				chmod 600 .ssh/authorized_keys' < /root/.ssh/authorized_keys 2>/dev/null
+		fi
+	fi
+	# The image brings the note "still the default password" with it; on an
+	# updated system that is usually not true
+	f=/etc/moraine/default-password
+	if [ -e $f ] && ! echo moraine | /usr/libexec/moraine/check-password root; then rm -f $f; fi
+	# up to 0.9.4: the web page's own copy of the password (MD5)
+	rm -f /etc/moraine/httpd.conf
+	# the download worker reads the Hugging Face token
+	f=/etc/moraine/hf-token
+	[ -f $f ] && { chgrp moraine-dl $f; chmod 640 $f; }
+	return 0
+}

@@ -68,6 +68,10 @@ grow_ab() {   # disk root-partition
 start() {
 	[ -e "$MARKER" ] && return 0
 
+	# a fresh install (an update brings the marker along): log in over SSH
+	# as "moraine"; root needs a key there (moraine-espimport reads this)
+	: > /etc/moraine/ssh-root-keys-only
+
 	local part name disk num
 	# the mounted root, not "a partition labelled moraine-root": with two
 	# Moraine disks in the box that could be the other one
