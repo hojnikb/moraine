@@ -11,6 +11,7 @@
 # moraine-download -d DIR put-init NAME | put-chunk NAME OFFSET LENGTH
 #                       | put-done NAME | put-abort NAME
 #                                    -> the admin page's uploads (stdin)
+# moraine-download -d DIR rm NAME    -> delete a file or a model folder
 #
 # Started by root, the work is done by the user moraine-dl, who can write
 # to /models and has no other rights. For a folder that belongs to someone
@@ -124,6 +125,28 @@ cancel)
 	exit 0 ;;
 esac
 umask 022
+
+# ------------------------------------------------------------- delete ---
+# As the worker or the folder's owner if they may; root only for what root
+# put there. The folder is entered first, so swapping a part of its path
+# for a link changes nothing, and rm never follows links.
+if [ "$1" = -d ] && [ "$3" = rm ]; then
+	dir=$(dest_resolve "$2") || exit 64
+	name=$4
+	case $name in ''|.|..|*/*) die "bad file name: $name" ;; esac
+	[ "$dir/$name" != "$MODELS" ] || die "that is the models folder itself"
+	cd "$dir" 2>/dev/null && [ "$(pwd -P)" = "$dir" ] || die "cannot enter $dir"
+	[ -e "$name" ] || [ -L "$name" ] || die "no such file: $dir/$name"
+	if [ "$(id -u)" = 0 ]; then
+		for u in $WORKER "$(stat -c %u .):$WORKER"; do
+			su-exec "$u" rm -rf "./$name" 2>/dev/null
+			[ -e "$name" ] || [ -L "$name" ] || exit 0
+		done
+	fi
+	rm -rf "./$name" 2>/dev/null
+	[ -e "$name" ] || [ -L "$name" ] || exit 0
+	die "could not delete $dir/$name"
+fi
 
 # ------------------------------------------------------------ uploads ---
 # The admin page sends files in slices; each is written at its offset into

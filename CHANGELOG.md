@@ -7,6 +7,68 @@ overtaken by a newer one. The [README](README.md) describes how things work now.
 Downloads, and the releases before 0.3, are on the
 [releases page](https://github.com/hojnikb/moraine/releases).
 
+## 1.0 (30 December 2026)
+
+**Models**
+
+- **Delete them.** On the admin page under *Models*, *Library*, and in
+  `moraine-setup` under *Models*. Moraine shows the files, the space and the
+  profiles that use the model, and asks before anything goes. The profiles
+  stay, unless you tick them off as well.
+  - Split models go as a whole, BCQ folders too, and an emptied subfolder of
+    `/models` after them.
+  - Vision projectors, draft heads, unfinished downloads and orphaned parts of
+    split models are listed as well. Profiles that used a projector or a draft
+    head go on without it.
+  - If the model is loaded, the server is stopped first. If it belonged to the
+    active profile, the board starts without a model next time instead of
+    waiting a minute for a file that is gone.
+  - Files on other drives can be deleted once you allowed writing to the drive.
+    Models that Ollama or a Hugging Face cache manages are refused, because
+    deleting them from the outside breaks their books.
+  - On the command line: `moraine-setup cli models` and
+    `moraine-setup cli model-delete PATH [profiles]`.
+- **Muse Glimmer 1.5 30B on PreonStar**, as a BCQ folder (text only, one click
+  in the download list). The project measured 22 tokens/s on one board; with
+  its draft head, QuarkStar is still the faster home for this model.
+- unsloth replaced its Qwen4-35B-A3B UD-IQ2_XXS file with a slightly bigger
+  one, which is what QuarkStar is now tuned on. The list has the new size. To
+  get it, delete the old one and download it again.
+
+**QuarkStar's hybrid KV cache**
+
+- **A new choice for the KV cache, `hybrid`**, in the wizard and the profile
+  editor: a format of its own for each kind of layer. QuarkStar made it its
+  default this month, but Moraine always asked for a uniform cache, so nobody
+  here got it.
+- It exists for Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5. At 64K
+  tokens the cache takes 380 instead of 600 MiB for Qwen4 and 664 instead of
+  899 MiB for Inkling (against q8_0/q4_0). Muse gains only at long contexts:
+  343 instead of 372 MiB at 64K, a little more memory than before at 32K. The project
+  found no loss of quality outside its margin of error.
+- New QuarkStar profiles for these models start with it. **Existing profiles
+  keep what they have**: edit one to switch. It needs the whole model in GPU
+  memory, so it isn't offered together with SSD streaming.
+- The memory estimate for Qwen4 on QuarkStar now counts the search index that
+  lies next to the KV cache.
+
+**Fixed**
+
+- **New profile, model picked from the list: all settings came back empty**, and
+  saving failed with "Micro-batch must be a number". Found and fixed by
+  @mix3d ([#1](https://github.com/hojnikb/moraine/pull/1)).
+- The memory estimate of BCQ folders counts layers stored in a subfolder.
+- An update started with `ssh -t box doas moraine-update install` could die with
+  the closing terminal and stay at "starting".
+
+**Newer parts**
+
+- llama.cpp b13816, QuarkStar `22ce051` (faster Qwen4, more reliable tool calls,
+  keeps chat checkpoints when a reply is retried), PreonStar `3f0f23a` (Muse
+  Glimmer, strict JSON schemas with length and number limits), llama-swap v287,
+  and Alpine's current packages, musl included. Kernel, Mesa, llama.cpp-bc250
+  and the governor have no newer version.
+
 ## 0.9.5 (27 December 2026)
 
 This one is about security. **Please update.** Thanks to **@daelikon**, who read

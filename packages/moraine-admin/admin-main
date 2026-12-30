@@ -464,6 +464,29 @@ EOT
 	exit 0
 }
 
+uenc() { printf %s "$1" | sed 's/%/%25/g; s/+/%2B/g; s/&/%26/g; s/#/%23/g; s/ /%20/g; s/"/%22/g; s/</%3C/g; s/>/%3E/g'"; s/'/%27/g"; }
+
+# "Delete this?": what goes, and who uses it. Works without JavaScript.
+render_delete() {   # path
+	local p=$1 why users extra=
+	why=$(model_delete_check "$p") || redirect "Not deleted: $why" hf
+	list_extras | cut -f1 | grep -qxF -- "$p" && extra=1
+	users=$(model_users "$p")
+	render_head "Delete a model" "Gone means gone: there is no trash can on this box."
+	cat <<EOT
+<main><section class="card wide"><h2>$(h "$(model_label_bcq "$p")")</h2>
+<table><tr><th>Files</th><td>$(model_parts "$p" | sed 's#^/srv/models/#/models/#' | esc | sed 's/$/<br>/')</td></tr>
+<tr><th>Space it frees</th><td>$(hmib "$( [ -n "$extra" ] && du -smL "$p" | cut -f1 || model_size_mib "$p")")</td></tr>
+<tr><th>Used by</th><td>$( [ -n "$users" ] && echo "$users" | esc | tr '\n' ' ' || echo "no profile")</td></tr></table>
+$(model_loaded "$p" && echo '<div class="msg err">It is loaded right now. The LLM server is stopped first.</div>')
+<form method="post" action="$SELF"><input type="hidden" name="action" value="model-delete"><input type="hidden" name="model" value="$(h "$p")">
+$( if [ -n "$users" ] && [ -z "$extra" ]; then echo '<label><input type="checkbox" name="profiles" value="yes"> Delete these profiles too (otherwise they stay, without a model)</label>'
+elif [ -n "$users" ]; then echo '<p class="hint">These profiles stay and go on without image input.</p>'; fi )
+<div class="row"><button class="danger">Delete</button><a class="btn" href="$SELF?page=hf#Library">Keep it</a></div></form></section></main></body></html>
+EOT
+	exit 0
+}
+
 # Everything that can be loaded, wherever it is, with what to do about it.
 library_card() {
 	local p size real src n=0 running place
@@ -486,10 +509,19 @@ library_card() {
 				printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="model-copy"><input type="hidden" name="model" value="%s"><button>Copy to /models</button></form> ' \
 					"$SELF" "'Copy this model ($(hmib "$size")) to /models? The original stays.'" "$(h "$p")" ;;
 			esac
-			case $real in /root/*) ;; *) printf '<a class="btn p" href="%s?page=profile&amp;model=%s">New profile</a>' "$SELF" "$(h "$p")" ;; esac
-			echo '</td></tr>'
+			case $real in /root/*) ;; *) printf '<a class="btn p" href="%s?page=profile&amp;model=%s">New profile</a> ' "$SELF" "$(uenc "$p")" ;; esac
+			printf '<a class="btn quiet" href="%s?page=hf&amp;del=%s">Delete</a></td></tr>\n' "$SELF" "$(uenc "$p")"
 		done < "$TMP/lib"
 		echo '</table>'
+	fi
+	list_extras > "$TMP/extras"
+	if [ -s "$TMP/extras" ]; then
+		echo '<details><summary>Projectors, draft heads and leftovers in /models</summary><table class="stack">'
+		while IFS="$(printf '\t')" read -r p size src; do
+			printf '<tr><td><b>%s</b><br><span class="hint">%s</span></td><td style="white-space:nowrap">%s</td><td>%s</td><td class="act"><a class="btn quiet" href="%s?page=hf&amp;del=%s">Delete</a></td></tr>\n' \
+				"$(h "${p##*/}")" "$(h "$(pretty_dir "$(dirname "$p")")")" "$(hmib "$size")" "$src" "$SELF" "$(uenc "$p")"
+		done < "$TMP/extras"
+		echo '</table></details>'
 	fi
 	cat <<EOT
 <form class="row" method="post" action="$SELF"><input type="hidden" name="action" value="find-scan"><button>Search all drives again</button>
@@ -609,6 +641,9 @@ EOT
 }
 
 render_hf() {
+	local del
+	del=$(field "$QUERY_STRING" del)
+	[ -n "$del" ] && render_delete "$del"
 	render_head "Models" "$(df -Pm "$MODELS" 2>/dev/null | awk 'NR==2 { printf "%.1f GiB free in /models", $4 / 1024 }')"
 	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
 	cat <<EOT
@@ -843,16 +878,21 @@ validate_state() {
 	if star; then
 		model_meta "$M_PATH"
 		if ! star_ok; then
-			if [ "$M_ENGINE" = p36 ]; then VERR="PreonStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B and Inkling 2 Mini only)."
+			if [ "$M_ENGINE" = p36 ]; then VERR="PreonStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B, Inkling 2 Mini, and Muse Glimmer 1.5 as a BCQ folder only)."
 			elif [ "$(q36_model_kind)" = nemochonk ]; then VERR="NemoChonk-Nano runs on llama.cpp-bc250 (NVMe mode) only."
 			elif model_pruned; then VERR="QuarkStar can't run a pruned vocabulary: use llama.cpp or PreonStar."
 			else VERR="QuarkStar can't run this model (Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen3.8 Flash Next, Qwen4-35B-A3B, Muse Glimmer 1.5 and Inkling 2 Mini only)."; fi
 			return
 		fi
-		q36_kv_valid "$M_KV" || { VERR="Invalid KV cache type for $(engine_label)."; return; }
 		is_uint "$M_CTX" && [ "$M_CTX" -ge 512 ] || { VERR="Context: a number of at least 512 ($(engine_label) has no Auto)."; return; }
 		case $Q_MTP in on) ;; *) Q_MTP=off ;; esac
 		case $Q_SSD in on) case $(q36_model_kind):$M_ENGINE in moe:*|flash:*|qwen4:q36) ;; *) Q_SSD=off ;; esac ;; *) Q_SSD=off ;; esac
+		if ! q36_kv_valid "$M_KV"; then
+			if [ "$M_KV" = hybrid ] && kv_hybrid_model; then VERR="The hybrid KV layout needs the whole model in GPU memory: turn SSD streaming off, or save again with q8_0 / q4_0."
+			elif [ "$M_KV" = hybrid ]; then VERR="The hybrid KV layout is for QuarkStar with Qwen4-35B-A3B, Inkling 2 Mini or Muse Glimmer 1.5."
+			else VERR="Invalid KV cache type for $(engine_label)."; fi
+			return
+		fi
 		[ "$(q36_model_kind)" = inkling ] && Q_MTP=off
 		[ "$(q36_model_kind)" = qwen4 ] && ! qwen4_mtp_ok && Q_MTP=off
 		[ "$(q36_model_kind)" = muse ] && [ -z "$(muse_draft_for "$M_PATH")" ] && Q_MTP=off
@@ -1034,12 +1074,13 @@ render_q36_fields() {
 	cat <<EOF
 <div class="grid">
 <div><label>KV cache precision</label><select name="kv">
-<option value="q8_0/q4_0"$(sel "$M_KV" q8_0/q4_0)>q8_0 / q4_0 - $e default</option>
+$(kv_hybrid_ok && echo "<option value=\"hybrid\"$(sel "$M_KV" hybrid)>hybrid - engine default</option>")
+<option value="q8_0/q4_0"$(sel "$M_KV" q8_0/q4_0)>q8_0 / q4_0$(kv_hybrid_ok || echo " - $e default")</option>
 <option value="q8_0/q8_0"$(sel "$M_KV" q8_0/q8_0)>q8_0 / q8_0</option>
 <option value="f16/q8_0"$(sel "$M_KV" f16/q8_0)>f16 / q8_0</option>
 <option value="f16/f16"$(sel "$M_KV" f16/f16)>f16 / f16 - full</option>
 <option value="q4_0/q4_0"$(sel "$M_KV" q4_0/q4_0)>q4_0 / q4_0 - smallest</option>
-</select><p class="hint">$( [ -n "$ink" ] && echo "Only 8 of Inkling's 48 looped layers keep a full-length KV cache (the rest use a 1024-token window), so long contexts stay small." || { [ "$(q36_model_kind)" = muse ] && echo "39 of Muse Glimmer's 52 layers use a 2048-token window, so long contexts stay small." || echo "Only every 4th layer keeps a KV cache, so even long contexts stay small."; })</p></div>
+</select><p class="hint">$( [ -n "$ink" ] && echo "Only 8 of Inkling's 48 looped layers keep a full-length KV cache (the rest use a 1024-token window), so long contexts stay small." || { [ "$(q36_model_kind)" = muse ] && echo "39 of Muse Glimmer's 52 layers use a 2048-token window, so long contexts stay small." || echo "Only every 4th layer keeps a KV cache, so even long contexts stay small."; })$( if kv_hybrid_ok; then echo " <b>Hybrid</b>: $(h "$(kv_hybrid_label)"). At 64K tokens it takes $(kv_mib 65536 hybrid | cut -d' ' -f1) MiB, q8_0 / q4_0 $(kv_mib 65536 q8_0 q4_0 | cut -d' ' -f1) MiB; the project measured the same quality within its margin of error."; elif kv_hybrid_model; then echo " QuarkStar's hybrid layout is available with SSD streaming off."; fi )</p></div>
 <div><label>Context length (tokens)</label><select name="ctx">
 EOF
 	if [ -n "$flash" ]; then
@@ -1080,6 +1121,7 @@ $( if [ -n "$ink" ]; then echo '<input type="hidden" name="q_mtp" value="off">';
 	if [ -n "$MI_BCQ" ]; then echo "Uses the BCQ folder's mtp.safetensors (draft 5, PreonStar's setting)."
 	elif [ "$M_ENGINE" = p36 ]; then m=$(mtp_for "$M_PATH"); [ -n "$m" ] && echo "Uses $(h "$(basename "$m")") from the model's folder." || echo "<b>No mtp-*.gguf next to the model</b>: download it from the PreonStar list, or this stays off."
 	else echo "Uses the draft head inside unsloth's Qwen4 GGUF (draft 2)."; fi
+elif [ "$(q36_model_kind):$M_ENGINE" = muse:p36 ]; then echo "PreonStar has no draft head for Muse Glimmer: this stays off."
 elif [ "$(q36_model_kind)" = muse ]; then m=$(muse_draft_for "$M_PATH"); [ -n "$m" ] && echo "Uses $(h "$(basename "$m")") from the model's folder." || echo "<b>No DFlash2 head next to the model</b>: download it from the QuarkStar list, or this stays off."
 else echo "Uses the MTP head inside the model file (the projects' release GGUFs have one)."; fi )</p></div>
 EOM
@@ -1121,6 +1163,7 @@ render_editor() {   # orig-name error
 <form method="post" action="$SELF?page=profile" id="pf">
 <input type="hidden" name="orig" value="$(h "$orig")">
 <input type="hidden" name="prev_model" value="$(h "$M_PATH")">
+<input type="hidden" name="prev_engine" value="$(h "$M_ENGINE")">
 <div class="grid">
 <div><label>Profile name</label><input type="text" name="name" value="$(h "$P_NAME")" maxlength="40" pattern="[A-Za-z0-9._-]+" required></div>
 <div style="grid-column:span 2"><label>Model</label><select name="model" onchange="this.form.elements['do'][0].click()">
@@ -1341,6 +1384,13 @@ if [ "$page" = profile ]; then
 			M_ALIAS=$(model_label "$M_PATH"); M_MMPROJ=
 			is_bcq "$M_PATH" && M_ENGINE=p36
 		fi
+		# another engine picked in the form: the defaults that go with it
+		was=$(field "$body" prev_engine) new=$M_ENGINE
+		case $was in llama|bc250|p36)
+			if [ "$new" = q36 ] && [ -n "$M_PATH" ] && model_exists "$M_PATH" && model_meta "$M_PATH"; then
+				M_ENGINE=$was; engine_set q36
+			fi ;;
+		esac
 		if [ "$do" = estimate ] || [ -z "$do" ]; then
 			render_editor "$orig" ""
 		fi
@@ -1612,6 +1662,11 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		setsid "$FINDER" scan </dev/null >/dev/null 2>&1 &
 		sleep 1
 		redirect "Searching the drives for models" hf ;;
+	model-delete)
+		src=$(field "$body" model)
+		case $src in /*) ;; *) redirect "Unknown model" hf ;; esac
+		err=$("$MS" cli model-delete "$src" "$( [ "$(field "$body" profiles)" = yes ] && echo profiles)" 2>&1)
+		redirect "$(printf %s "$err" | tail -n1)" hf ;;
 	model-copy)
 		src=$(field "$body" model)
 		awk -F'\t' -v p="$src" '$1 == p { f = 1 } END { exit !f }' "$MODEL_INDEX" 2>/dev/null || redirect "Model not found, search the drives again" hf

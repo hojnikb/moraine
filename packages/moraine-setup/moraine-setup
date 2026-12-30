@@ -548,6 +548,16 @@ bcq_meta() {   # dir
 		MI_LOOP_S=$(j .loop_config.core_start) MI_LOOP_E=$(j .loop_config.core_end) MI_LOOP_N=$(j .loop_config.num_passes)
 		[ -n "$MI_LAYERS" ] && [ -n "$MI_EMBD" ]
 		return ;;
+	MuseGlimmer*)
+		# Muse Glimmer 1.5, text only: 3 sliding-window layers, 1 global
+		MI_ARCH=muse-glimmer
+		MI_LAYERS=$(j .num_hidden_layers) MI_EMBD=$(j .hidden_size)
+		MI_HEADS=$(j .num_attention_heads) MI_KVH=$(j .num_key_value_heads)
+		MI_KL=$(j .head_dim) MI_VL=$MI_KL MI_CTX=$(j .max_position_embeddings)
+		MI_SWA=$(j .sliding_window) MI_VOCAB=$(j .vocab_size)
+		MI_SWA_PAT=$(jq -r '(.text_config // .) | [.layer_types[] | if . == "sliding_attention" then "1" else "0" end] | join(",")' "$c" 2>/dev/null)
+		[ -n "$MI_LAYERS" ] && [ -n "$MI_EMBD" ]
+		return ;;
 	esac
 	MI_CTX=$(j .max_position_embeddings) MI_LAYERS=$(j .num_hidden_layers)
 	MI_EMBD=$(j .hidden_size) MI_HEADS=$(j .num_attention_heads)
@@ -637,9 +647,11 @@ model_mem_mib() {   # path [mtp on/off]
 			echo $(( (r + 524288) / 1048576 ))
 			return
 		fi
-		find -L "$1" -maxdepth 1 -type f -name '*.safetensors' -exec stat -c '%n %s' {} + 2>/dev/null |
-			awk -v mtp="${2:-off}" '{ s = $2
-				if ($1 ~ /\/head\.safetensors$/) s /= 3
+		# (Muse Glimmer's layers are files in a folder; 1/4 of its head stays)
+		{ find -L "$1" -maxdepth 1 -type f -name '*.safetensors' -exec stat -c '%n %s' {} +
+		  find -L "$1/layers" -maxdepth 1 -type f -name '*.safetensors' -exec stat -c '%n %s' {} +; } 2>/dev/null |
+			awk -v mtp="${2:-off}" -v hd="$( [ -d "$1/layers" ] && echo 4 || echo 3)" '{ s = $2
+				if ($1 ~ /\/head\.safetensors$/) s /= hd
 				if ($1 ~ /\/mtp\.safetensors$/ && mtp != "on") s = 0
 				t += s } END { printf "%d\n", t / 1048576 + 0.5 }'
 		return
@@ -670,6 +682,7 @@ model_reads_ngrams() {   # path
 # QuarkStar supports officially.
 muse_draft_for() {   # model -> draft gguf (or nothing)
 	local f
+	[ "$M_ENGINE" = p36 ] && return 0     # PreonStar has no Muse draft head
 	for f in "$(dirname "$1")"/*DFlash2-Q2-600M*.gguf "$(dirname "$1")"/*DFlash2*.gguf; do
 		[ -f "$f" ] && { echo "$f"; return 0; }
 	done
@@ -696,7 +709,12 @@ kv_bytes() {   # type → bytes per element (x10000, integer)
 
 # KV cache MiB for a context size. Echoes "MiB note".
 kv_mib() {   # ctx ktype vtype
-	awk -v ctx="$1" -v bk="$(kv_bytes "$2")" -v bv="$(kv_bytes "$3")" \
+	[ "$2" = hybrid ] && { kv_hybrid_mib "$1"; return; }
+	# QuarkStar keeps a search index next to Qwen4's KV cache: 128 values per
+	# 4 tokens and attention layer, in FP32 with the uniform layouts
+	local idx=0
+	[ "$M_ENGINE" = q36 ] && [ "$(q36_model_kind)" = qwen4 ] && [ "$Q_SSD" != on ] && idx=1280
+	awk -v idx=$idx -v ctx="$1" -v bk="$(kv_bytes "$2")" -v bv="$(kv_bytes "$3")" \
 	    -v L="$MI_LAYERS" -v embd="$MI_EMBD" -v heads="$MI_HEADS" -v kvh="$MI_KVH" \
 	    -v kl="$MI_KL" -v vl="$MI_VL" -v swa="$MI_SWA" -v pat="$MI_SWA_PAT" -v fai="$MI_FAI" \
 	    -v lora="$MI_LORA" -v rope="$MI_ROPE" -v arch="$MI_ARCH" -v ub="${M_UB:-512}" \
@@ -749,7 +767,23 @@ kv_mib() {   # ctx ktype vtype
 		else if (fullswa) note = (note ? note "; " : "") "full-size sliding-window cache"
 		else if (swa != "" && swa > 0) note = (note ? note "; " : "") "sliding window: estimate is an upper bound"
 		if (lora != "" && lora > 0) note = "MLA latent cache"
-		printf "%d %s\n", tot / 1048576 + 0.5, note
+		printf "%d %s\n", (tot + idx * ctx) / 1048576 + 0.5, note
+	}'
+}
+
+# QuarkStar's hybrid layout (its docs/KV_CACHE.md and context estimate):
+#   qwen4     10 attention layers, NVFP4 keys and values (576 bytes a token)
+#             plus the index in FP8 (32)
+#   inkling   8 global layers in Q4_0 (1152), 40 layers with a 1024-token
+#             window in Q8_0 (2176)
+#   muse      13 global layers in Q4_1 (320), 39 layers with a 2048-token
+#             window in F16 (1024)
+kv_hybrid_mib() {   # ctx
+	awk -v ctx="$1" -v k="$(q36_model_kind)" 'BEGIN {
+		if (k == "qwen4") { t = 10 * 608 * ctx; n = "hybrid: KV only on attention layers" }
+		else if (k == "inkling") { w = ctx < 1055 ? ctx : 1055; t = 8 * 1152 * ctx + 40 * 2176 * w; n = "sliding window 1024 on 40/48 layers" }
+		else if (k == "muse") { w = ctx < 2175 ? ctx : 2175; t = 13 * 320 * ctx + 39 * 1024 * w; n = "sliding window 2048 on 39/52 layers" }
+		printf "%d %s\n", t / 1048576 + 0.5, n
 	}'
 }
 
@@ -1071,6 +1105,152 @@ list_models() {   # → "path<TAB>size_mib" for every candidate, deduplicated
 		echo "$real" >> "$seen"
 		printf '%s\t%s\n' "$p" "$size"
 	done < "$MODEL_INDEX"
+}
+
+# What else lies in /models and takes space: projectors, draft heads, parts
+# of split models whose first part is gone, and unfinished downloads nobody
+# works on. "path<TAB>size_mib<TAB>kind"
+list_extras() {
+	local p k b
+	for p in $(model_roots | tail -n1); do
+		find "$p" -mindepth 1 -maxdepth 5 -name .found -prune -o \( -type d -name '*.download' -prune -print \) \
+			-o \( -type f -o -type l \) \( -iname '*.gguf' -o -name '*.part' \) -print 2>/dev/null
+	done | while IFS= read -r p; do
+		b=${p##*/} k=
+		case $p in
+		*.download/*|*/ple/*) continue ;;
+		*.part|*.download)
+			# (an upload has no job, but its file is growing)
+			[ -n "$(find "$p" -maxdepth 0 -mmin -3)" ] || dl_busy "${b%.*}" || dl_busy "$(printf %s "${b%.*}" | sed 's/-[0-9]*-of-/-00001-of-/')" || k="unfinished download" ;;
+		*) case $(printf %s "$b" | tr A-Z a-z) in
+			*mmproj*) k="vision projector" ;;
+			mtp-*|old_mtp-*|dflash-*|dspark-*|*dflash2*|*dspark*) k="draft head" ;;
+			*-of-*) case $b in *-00001-of-*) ;; *) [ -e "$(printf %s "$p" | sed 's/-[0-9]*-of-\([0-9]*\.[A-Za-z]*\)$/-00001-of-\1/')" ] || k="part of an incomplete model" ;; esac ;;
+			esac ;;
+		esac
+		[ -n "$k" ] && printf '%s\t%s\t%s\n' "$p" "$(du -smL "$p" 2>/dev/null | cut -f1)" "$k"
+	done | sort
+}
+
+# --- deleting models ---
+# The files that make up a model, one per line: every part of a split one.
+# For a link the model finder made, the real files.
+model_parts() {   # path
+	local p=$1 f
+	case $p in */.found/*) p=$(readlink "$p") ;; esac
+	case $p in
+	*-00001-of-*) for f in "${p%-00001-of-*}"-*-of-*"${p##*-00001-of-}"; do [ -e "$f" ] || [ -L "$f" ] && printf '%s\n' "$f"; done ;;
+	*) printf '%s\n' "$p" ;;
+	esac
+}
+# Profiles that name the file, as their model or as their projector
+model_users() {   # path
+	local r p
+	r=$(readlink -f "$1")
+	for p in $(profile_list); do
+		( state_load "$(profile_file "$p")"
+		  for f in "$M_PATH" "$M_MMPROJ"; do [ -n "$f" ] && [ "$(readlink -f "$f")" = "$r" ] && { echo "$p"; break; }; done )
+	done
+}
+# Is an engine running that was started with this file?
+model_loaded() {   # path
+	local r pid
+	r=$(readlink -f "$1")
+	for pid in $(pidof llama-server q36-server p36-server llama-bench q36-bench p36-bench 2>/dev/null); do
+		tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | grep '^/' | while IFS= read -r f; do
+			[ "$(readlink -f "$f")" = "$r" ] && echo yes
+		done | grep -q yes && return 0
+	done
+	return 1
+}
+# May it be deleted here? Prints why not.
+model_delete_check() {   # path
+	local p=$1 r src f n
+	r=$(readlink -f "$p")
+	src=$(awk -F'\t' -v p="$p" '$1 == p { print $4; exit }' "$MODEL_INDEX" 2>/dev/null)
+	{ list_models; list_extras; cat "$MODEL_INDEX" 2>/dev/null; } | cut -f1 | grep -qxF -- "$p" ||
+		{ echo "not a model in the list: $p"; return 1; }
+	case $src in
+	ollama) echo "Ollama manages this one, and deleting its files behind its back would break its list: use \"ollama rm\" on that system"; return 1 ;;
+	hf) echo "this is in a Hugging Face cache, which keeps the file under another name: use \"hf cache delete\" on that system"; return 1 ;;
+	esac
+	for f in "$DL_DIR"/*.state; do
+		[ -f "$f" ] || continue
+		n=${f##*/}; n=${n%.state}
+		dl_busy "$n" || continue
+		{ [ "$(readlink -f "$(dl_kv "$n" a1)")" = "$r" ] || [ "$(dl_kv "$n" dir)/$n" = "$r" ]; } &&
+			{ echo "a running job is using it ($(dl_kv "$n" kind) $n): wait for it or cancel it"; return 1; }
+	done
+	f=$(model_parts "$p" | head -n1)
+	[ -w "$(dirname "$f")" ] || { echo "the drive is mounted read-only: allow writing to it first (Drives)"; return 1; }
+	return 0
+}
+# Delete a model or one of the extras. Profiles that use it are kept, unless
+# asked for; the server is stopped if it has the model loaded, and never
+# left configured for a file that is gone.
+model_delete() {   # path [profiles]
+	local p=$1 r why users u f d n act run= extra= size lost= conf=
+	why=$(model_delete_check "$p") || { echo "not deleted: $why" >&2; return 1; }
+	r=$(readlink -f "$p"); act=$(profile_active); users=$(model_users "$p")
+	list_extras | cut -f1 | grep -qxF -- "$p" && extra=1
+	if [ -d "$r" ]; then size=$(du -sm "$r" | cut -f1); else size=$(model_parts "$p" | while IFS= read -r f; do du -sm "$f"; done | awk '{ t += $1 } END { print t + 0 }'); fi
+	f=$(conf_get "$LLAMA_CONF" LLAMA_MODEL)
+	[ -n "$f" ] && [ "$(readlink -f "$f")" = "$r" ] && conf=1
+	if model_loaded "$p"; then
+		llama_running && run=1
+		rc-service llama-server stop >/dev/null 2>&1
+	fi
+	rm -f "$TMP/changed"
+	model_parts "$p" > "$TMP/parts"
+	while IFS= read -r f; do
+		d=$(readlink -f "$(dirname "$f")")
+		why=$("$DLD" -d "$d" rm "$(basename "$f")" 2>&1 </dev/null) || { echo "${why#moraine-download: }" >&2; return 1; }
+	done < "$TMP/parts"
+	case $p in */.found/*) rm -f "$p" ;; esac
+	# an emptied subfolder of /models goes too
+	while case $d in /srv/models/?*) : ;; *) false ;; esac; do rmdir "$d" 2>/dev/null || break; d=${d%/*}; done
+
+	if [ -n "$extra" ]; then
+		# profiles go on without image input or speculative decoding
+		for u in $(profile_list); do
+			( state_load "$(profile_file "$u")"; n=
+			  [ -n "$M_MMPROJ" ] && printf '%s\n' "$users" | grep -qxF -- "$u" && M_MMPROJ= n=1
+			  if star && [ "$Q_MTP" = on ] && model_exists "$M_PATH" && [ "$(dirname "$(readlink -f "$M_PATH")")" = "$(dirname "$r")" ]; then
+				model_meta "$M_PATH"
+				case $(q36_model_kind) in
+				muse) [ -n "$(muse_draft_for "$M_PATH")" ] || Q_MTP=off n=1 ;;
+				qwen4) qwen4_mtp_ok || Q_MTP=off n=1 ;;
+				esac
+			  fi
+			  [ -n "$n" ] || exit 0
+			  state_save "$(profile_file "$u")"; echo "$u" >> "$TMP/changed" )
+		done
+		users=$(cat "$TMP/changed" 2>/dev/null)
+	elif [ "$2" = profiles ]; then
+		for u in $users; do rm -f "$(profile_file "$u")"; done
+	fi
+	if [ -n "$act" ]; then
+		[ -z "$extra" ] && printf '%s\n' "$users" | grep -qxF -- "$act" &&
+			{ lost=1 act=; rm -f "$ACTIVE_FILE"; }
+	fi
+	if [ "$(server_mode)" = swap ]; then
+		# (without a configuration the service says so instead of starting)
+		gen_swap_yaml "$act" >/dev/null 2>&1 || { rm -f "$SWAP_YAML"; run=; }
+		write_swap_conf "$act"
+	elif [ -n "$extra" ]; then
+		if [ -n "$act" ] && grep -qxF -- "$act" "$TMP/changed" 2>/dev/null; then
+			( state_load "$(profile_file "$act")"; model_exists "$M_PATH" || exit 0
+			  model_meta "$M_PATH"; star && q36_meta_fixup; state_save; write_llama_conf )
+		fi
+	else
+		run=
+		if [ -n "$conf" ]; then
+			# "no model configured yet", instead of a minute's wait at boot
+			sed -i 's/^LLAMA_MODEL=.*/LLAMA_MODEL=""/' "$LLAMA_CONF"; sync_esp_conf
+		fi
+	fi
+	[ -n "$run" ] && ( cli_restart start )
+	echo "Deleted $(model_label "$p"), $(hmib "$size") freed$( [ -n "$users" ] && { if [ -n "$extra" ]; then echo "; $(case ${p##*/} in *[Mm][Mm][Pp][Rr][Oo][Jj]*) echo "image input" ;; *) echo "speculative decoding" ;; esac) is off now in: $(echo $users)"; elif [ "$2" = profiles ]; then echo ", and its profiles: $(echo $users)"; else echo "; these profiles have no model now: $(echo $users)"; fi; })$( [ -n "$lost" ] && echo ". It was the active one: pick another profile to run")"
 }
 
 # Mount drives that aren't mounted yet (moraine-drives does it at boot and
@@ -1566,6 +1746,8 @@ engine_runs() {   # engine kind
 	[ "$1" = q36 ] && model_pruned && return 1
 	# QuarkStar reads only the looped Inkling layout (inkling2_loop)
 	[ "$1:$2" = q36:inkling ] && [ "$MI_ARCH" != inkling2_loop ] && return 1
+	# PreonStar runs Muse Glimmer from its BCQ folder only
+	[ "$1:$2" = p36:muse ] && [ -n "$MI_BCQ" ] && return 0
 	case $1:$2 in
 		q36:moe|q36:dense|q36:flash|q36:qwen4|q36:inkling|q36:muse) return 0 ;;
 		p36:moe|p36:dense|p36:qwen4|p36:inkling) return 0 ;;
@@ -1591,12 +1773,39 @@ q36_meta_fixup() {
 }
 
 # The star engines' KV types and sensible pairs (default q8_0 K / q4_0 V).
-q36_kv_valid() { case $1 in q8_0/q4_0|q8_0/q8_0|f16/f16|q4_0/q4_0|f16/q8_0) return 0 ;; esac; return 1; }
+# "hybrid" is QuarkStar's own layout, a different format per kind of layer
+# and model. It has no name on the command line: QuarkStar uses it when
+# neither -ctk nor -ctv is given, for these models and only when they are
+# resident (with --ssd-streaming no flags would mean f16/f16).
+q36_kv_valid() {
+	case $1 in q8_0/q4_0|q8_0/q8_0|f16/f16|q4_0/q4_0|f16/q8_0) return 0 ;; hybrid) kv_hybrid_ok; return ;; esac
+	return 1
+}
+kv_hybrid_model() {
+	[ "$M_ENGINE" = q36 ] && [ -z "$MI_BCQ" ] || return 1
+	case $(q36_model_kind) in qwen4|inkling|muse) return 0 ;; esac
+	return 1
+}
+kv_hybrid_ok() { kv_hybrid_model && [ "$Q_SSD" != on ]; }
+kv_hybrid_label() {   # what the layout is for this model
+	case $(q36_model_kind) in
+	qwen4)   echo "NVFP4 keys and values, FP8 index" ;;
+	inkling) echo "4-bit, 8-bit in the sliding window" ;;
+	muse)    echo "4-bit (Q4_1), f16 in the sliding window" ;;
+	esac
+}
+# The star engines' KV flags (none = hybrid)
+kv_flags() {
+	case $M_KV in
+	hybrid) kv_hybrid_ok || echo "-ctk q8_0 -ctv q4_0" ;;
+	*) echo "-ctk ${M_KV%/*} -ctv ${M_KV#*/}" ;;
+	esac
+}
 
 # Switch the current settings to an engine, fixing values the other ones
 # would reject.
 engine_set() {   # llama|bc250|q36|p36
-	local b k
+	local b k was=$M_ENGINE
 	M_ENGINE=$1
 	k=$(q36_model_kind)
 	# A star engine that can't run this model (PreonStar: Flash Next;
@@ -1607,7 +1816,6 @@ engine_set() {   # llama|bc250|q36|p36
 		else M_ENGINE=llama; fi
 	fi
 	if star; then
-		q36_kv_valid "$M_KV" || M_KV=q8_0/q4_0
 		q36_meta_fixup
 		case $k in
 		flash)
@@ -1642,6 +1850,10 @@ engine_set() {   # llama|bc250|q36|p36
 			[ -n "$(muse_draft_for "$M_PATH")" ] || Q_MTP=off ;;
 		*)	is_uint "$M_CTX" || M_CTX=32768 ;;
 		esac
+		# coming from another engine with the usual 8-bit cache: QuarkStar's
+		# own choice for the models that have one
+		[ "$was" != q36 ] && [ "$M_KV" = q8_0/q8_0 ] && kv_hybrid_ok && M_KV=hybrid
+		q36_kv_valid "$M_KV" || M_KV=q8_0/q4_0
 	else
 		case $M_KV in f16/f16|q8_0/q8_0|q8_0/q5_1|q8_0/q4_0|q4_0/q4_0|q5_1/q5_1) ;; *) M_KV=q8_0/q8_0 ;; esac
 		# MoE models whose experts don't fit need llama.cpp-bc250's NVMe
@@ -1733,7 +1945,7 @@ q36_compute_mib() {
 
 q36_args() {
 	local a
-	a="-ctk ${M_KV%/*} -ctv ${M_KV#*/}"
+	a=$(kv_flags)
 	if [ "$Q_MTP" = on ] && [ "$(q36_model_kind)" = qwen4 ]; then
 		# Qwen4's draft head, per engine and format (the projects' settings)
 		if [ -n "$MI_BCQ" ]; then a="$a --mtp-draft 5 --mtp-margin 1.0"
@@ -1756,7 +1968,7 @@ q36_args() {
 	[ -n "$Q_KVDISK" ] && a="$a --kv-disk-dir $(star_kvdir) --kv-disk-space-mb $Q_KVDISK"
 	[ -n "$M_MMPROJ" ] && a="$a --vision $M_MMPROJ"
 	[ -n "$M_EXTRA" ] && a="$a $M_EXTRA"
-	echo "$a"
+	echo "${a# }"
 }
 
 engine_args() { if star; then q36_args; else llama_args; fi; }
@@ -1973,14 +2185,24 @@ at f16, plus the fixed window cache."
 		note="Only every 4th layer of this model keeps a KV cache, so it stays small:
 ~$(hmib "$one") per 1K tokens at f16."
 	fi
-	choice=$(d --title "Step 2/7: KV cache precision ($(engine_label))" --cancel-label "Back" \
-		--default-item "$M_KV" --menu \
-"$note $(engine_label)'s own default is 8-bit keys and 4-bit values." 0 0 0 \
+	set -- \
 		"q8_0/q4_0" "8-bit K, 4-bit V  - engine default, recommended" \
 		"q8_0/q8_0" "8-bit K and V     - better for coding" \
 		"f16/q8_0"  "16-bit K, 8-bit V" \
 		"f16/f16"   "Full precision" \
-		"q4_0/q4_0" "4-bit K and V     - smallest") || return 1
+		"q4_0/q4_0" "4-bit K and V     - smallest"
+	if kv_hybrid_ok; then
+		shift 2
+		set -- hybrid "QuarkStar's default - $(kv_hybrid_label)" \
+			"q8_0/q4_0" "8-bit K, 4-bit V  - the usual uniform choice" "$@"
+		note="$note
+At 64K tokens: hybrid $(hmib "$(kv_mib 65536 hybrid | cut -d' ' -f1)"), 8-bit K / 4-bit V $(hmib "$(kv_mib 65536 q8_0 q4_0 | cut -d' ' -f1)").
+The project measured the same quality for both, within its margin of error."
+	else
+		note="$note $(engine_label)'s own default is 8-bit keys and 4-bit values."
+	fi
+	choice=$(d --title "Step 2/7: KV cache precision ($(engine_label))" --cancel-label "Back" \
+		--default-item "$M_KV" --menu "$note" 0 0 0 "$@") || return 1
 	M_KV=$choice
 	return 0
 }
@@ -2013,7 +2235,7 @@ not set up yet." 14 76 1 \
 		set -- warm "Warm weights at start: slower start, no first-use stalls" "$Q_WARM"
 		[ -n "$(muse_draft_for "$M_PATH")" ] && set -- mtp "Speculative decoding (DFlash2 head): ~1.3x faster replies" "$Q_MTP" "$@"
 		v=$(d --title "Step 4/7: $e options (Muse Glimmer 1.5)" --cancel-label "Back" --separate-output --checklist \
-"Space toggles, Enter continues.$( [ -n "$(muse_draft_for "$M_PATH")" ] || printf '\nNo DFlash2 draft head next to the model (Downloads, QuarkStar list:\nMuse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf).')" 14 76 2 "$@") || return 1
+"Space toggles, Enter continues.$( [ -n "$(muse_draft_for "$M_PATH")" ] || [ "$M_ENGINE" = p36 ] || printf '\nNo DFlash2 draft head next to the model (Downloads, QuarkStar list:\nMuse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf).')" 14 76 2 "$@") || return 1
 		Q_MTP=off Q_SSD=off Q_WARM=off
 		for k in $v; do
 			case $k in mtp) Q_MTP=on ;; warm) Q_WARM=on ;; esac
@@ -2028,6 +2250,11 @@ not set up yet." 14 76 1 \
 		for k in $v; do
 			case $k in mtp) Q_MTP=on ;; ssd) Q_SSD=on ;; warm) Q_WARM=on ;; esac
 		done
+		if [ "$M_KV" = hybrid ] && ! kv_hybrid_ok; then
+			M_KV=q8_0/q4_0
+			msg "The hybrid KV layout only works with the whole model in GPU memory.
+With SSD streaming the KV cache is 8-bit K, 4-bit V instead." "$e"
+		fi
 	else
 		v=$(d --title "Step 4/7: $e options" --cancel-label "Back" --separate-output --checklist \
 "Space toggles, Enter continues." 16 76 4 \
@@ -2124,14 +2351,14 @@ q36_bench() {   # prints a short report
 		# streaming (and Flash Next's one-token prefill) is slow: keep it short
 		echo "(SSD streaming: a short run, 256 tokens of context, 16 generated)"
 		( cd "$share" && P36_SHADER_DIR=$share $bin --vulkan -m "$M_PATH" --prompt-file "$share/bench-prompt.txt" --ssd-streaming \
-			-ctk "${M_KV%/*}" -ctv "${M_KV#*/}" --ctx-start 256 --ctx-max 256 --gen-tokens 16 2>&1 ) |
+			$(kv_flags) --ctx-start 256 --ctx-max 256 --gen-tokens 16 2>&1 ) |
 			tail -n 30
 		return
 	fi
 	echo "Prefill / decode at 2048 and 4096 tokens of context, 128 generated tokens each."
 	echo
 	( cd "$share" && P36_SHADER_DIR=$share $bin --vulkan -m "$M_PATH" --prompt-file "$share/bench-prompt.txt" \
-		-ctk "${M_KV%/*}" -ctv "${M_KV#*/}" --ctx-start 2048 --ctx-max 4096 --gen-tokens 128 2>&1 ) |
+		$(kv_flags) --ctx-start 2048 --ctx-max 4096 --gen-tokens 128 2>&1 ) |
 		tail -n 30
 }
 
@@ -2645,6 +2872,48 @@ edit, copy or delete it. * = active." \
 	done
 }
 
+# Pick a model to delete, whatever profiles there are.
+delete_models_menu() {
+	local c p size kind users txt how why
+	while :; do
+		list_models > "$TMP/del.m"; list_extras > "$TMP/del.x"
+		set --
+		c=0
+		while IFS="$(printf '\t')" read -r p size; do
+			c=$((c + 1))
+			set -- "$@" "$c" "$(printf '%-44.44s %9s  %s' "$(model_label_bcq "$p")" "$(hmib "$size")" "$(place_of "$p")")"
+		done < "$TMP/del.m"
+		while IFS="$(printf '\t')" read -r p size kind; do
+			c=$((c + 1))
+			set -- "$@" "$c" "$(printf '%-44.44s %9s  %s' "${p##*/}" "$(hmib "$size")" "$kind")"
+		done < "$TMP/del.x"
+		[ $c -eq 0 ] && { msg "Nothing to delete: no models found." "Delete models"; return 0; }
+		c=$(d --title "Delete models" --cancel-label "Back" --menu \
+"Pick one; you are asked before anything goes. Free in /models: $(mibs "$(free_bytes)")." $(menu_dims 1 $(( $# / 2 )) 84) "$@") || return 0
+		p=$(cat "$TMP/del.m" "$TMP/del.x" | sed -n "${c}p" | cut -f1)
+		why=$(model_delete_check "$p") || { msg "$(basename "$p") can't be deleted here:
+$why." "Delete models"; continue; }
+		users=$(model_users "$p")
+		txt="$(model_parts "$p" | sed 's#^/srv/models/#/models/#')
+$(hmib "$(cat "$TMP/del.m" "$TMP/del.x" | sed -n "${c}p" | cut -f2)"), gone for good.$(model_loaded "$p" && printf '\n\nIt is loaded right now: the LLM server is stopped first.')"
+		how=
+		if [ -n "$users" ] && [ "$c" -le "$(wc -l < "$TMP/del.m")" ]; then
+			how=$(d --title "Delete $(model_label "$p")?" --default-item no --menu "$txt
+
+Profiles that use it: $(echo $users)" $(menu_dims $(( $(printf '%s\n' "$txt" | wc -l) + 2 )) 3 72) \
+				no       "Keep everything" \
+				model    "Delete the model, keep the profiles" \
+				profiles "Delete the model and these profiles") || continue
+			[ "$how" = no ] && continue
+		else
+			d --title "Delete $(model_label "$p")?" --defaultno --yes-label "Delete" --no-label "Keep" --yesno "$txt$( [ -n "$users" ] && printf '\n\nImage input goes off in: %s' "$(echo $users)")" 0 0 || continue
+		fi
+		d --infobox "Deleting ..." 3 20
+		txt=$(model_delete "$p" "$how" 2>&1)
+		msg "$txt" "Delete models"
+	done
+}
+
 # ======================================================== downloads =======
 # Hugging Face search / URL downloads into /models. The download itself is
 # moraine-download, started detached: it keeps going when you leave this
@@ -2706,7 +2975,7 @@ dl_start() {   # hf REPO FILE TOTAL | url URL NAME | hfrepo REPO NAME TOTAL | pr
 	esac
 	if dl_busy "$name"; then dl_watch "$name"; return; fi
 	rm -f "${DL_DIR:?}/${name:?}.state"
-	setsid "$DLD" "$@" </dev/null >/dev/null 2>&1 &
+	( trap '' HUP; exec setsid "$DLD" "$@" </dev/null >/dev/null 2>&1 ) &
 	# Wait for the downloader to write its first state.
 	while [ ! -f "$DL_DIR/$name.state" ] && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
 	dl_watch "$name"
@@ -2957,7 +3226,7 @@ q4|https://huggingface.co/Ninnix96/Qwen3.6-35B-A3B-gguf/resolve/main/Qwen3.6-35B
 flash|https://huggingface.co/Ninnix96/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-gguf/resolve/main/Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|Qwen3.8-Flash-Next-GSQ-RCO-Coder-22GB-IQ2_XXS-00001-of-00002.gguf|48434|Qwen3.8 Flash Next, 2 parts (SSD streaming, very slow, fast SSD only)
 ink|https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/main/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf|Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf|10896|Inkling 2 Mini, GSQ-RCO IQ3_S (the QuarkStar project file)
 vink|https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-F16.gguf|Inkling-2-Mini-mmproj-F16.gguf|610|Vision projector for Inkling 2 Mini (F16)
-qw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|22312|Qwen4-35B-A3B, UD-IQ2_XXS + MTP head, 2 parts (11 GB n-grams on disk)
+qw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf|22809|Qwen4-35B-A3B, UD-IQ2_XXS + MTP head, 2 parts (11 GB n-grams on disk)
 vqw4|https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf|Qwen4-35B-A3B-mmproj-F16.gguf|857|Vision projector for Qwen4-35B-A3B (F16)
 muse|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf|Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf|12516|Muse Glimmer 1.5 30B, UD-IQ3_XXS (the file QuarkStar uses)
 musedf|https://huggingface.co/Ninnix96/Muse-Glimmer-1.5-30B-DFlash2-GGUF/resolve/main/Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf|Muse-Glimmer-1.5-30B-DFlash2-Q2-600M.gguf|569|DFlash2 draft head for Muse Glimmer 1.5 (speculative decoding)
@@ -2985,6 +3254,7 @@ musevis|https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/resolve/main/mm
 P36_MODELS='bcq|hfrepo:Trecto/Qwen4-35B-A3B-BCQ|Qwen4-35B-A3B-BCQ|24497|Qwen4-35B-A3B, BCQ folder + MTP (fastest; 11 GB n-grams on disk)
 bcqsw|hfrepo:Trecto/Swift-Qwen4-35B-A3B-BCQ|Swift-Qwen4-35B-A3B-BCQ|24497|Swift (Qwen4 finetune), BCQ
 bcqink|hfrepo:Trecto/Inkling-2-Mini-BCQ|Inkling-2-Mini-BCQ|12971|Inkling 2 Mini, BCQ folder
+bcqmuse|hfrepo:Trecto/Muse-Glimmer-1.5-30B-BCQ|Muse-Glimmer-1.5-30B-BCQ|13930|Muse Glimmer 1.5 30B, BCQ folder (text only)
 bcqtc|hfrepo:Trecto/ThinkingCap-Qwen4-35B-A3B-BCQ|ThinkingCap-Qwen4-35B-A3B-BCQ|24497|ThinkingCap (Qwen4 finetune, ~29% fewer thinking tokens), BCQ
 bcqab|hfrepo:Trecto/Qwen4-35B-A3B-abliterated-BCQ|Qwen4-35B-A3B-abliterated-BCQ|24497|Qwen4-35B-A3B abliterated (uncensored), BCQ
 bcqub|hfrepo:Trecto/Qwen4-35B-A3B-Unbound-BCQ|Qwen4-35B-A3B-Unbound-BCQ|24497|Qwen4-35B-A3B Unbound v1.3 (uncensored finetune), BCQ
@@ -3612,16 +3882,18 @@ server_menu() {
 models_menu() {
 	local c
 	while :; do
-		c=$(d --title "Get models" --cancel-label "Back" --menu \
-"Models live in /models ($(mibs "$(free_bytes)") free) or on any other drive." $(menu_dims 1 4 0) \
+		c=$(d --title "Models" --cancel-label "Back" --menu \
+"Models live in /models ($(mibs "$(free_bytes)") free) or on any other drive." $(menu_dims 1 5 0) \
 			dl    "Download (Hugging Face, recommended lists, any URL)" \
 			find  "Find models on the other drives" \
 			prune "Shrink a model's vocabulary (English/Latin only)" \
+			delete "Delete models, projectors and unfinished downloads" \
 			list  "Progress of downloads and copies") || return 0
 		case $c in
 		dl)    downloads_menu ;;
 		find)  find_models_menu ;;
 		prune) prune_menu ;;
+		delete) delete_models_menu ;;
 		list)  downloads_list ;;
 		esac
 	done
@@ -3690,7 +3962,7 @@ Change it now?" "Default password" && change_password
 			new      "New profile: pick a model, get guided through the rest" \
 			profiles "Profiles: activate, edit, copy ($(profile_list | wc -l) saved)" \
 			server   "LLM server: start, stop, boot, serving mode" \
-			models   "Get models: download, or find them on your drives" \
+			models   "Models: download, find on your drives, delete" \
 			drives   "Drives: other disks, read-only or writable" \
 			hardware "GPU and memory: compute units, clocks, memory pool" \
 			system   "System: update, password, benchmark, reboot") || {
@@ -3744,6 +4016,8 @@ cli_main() {
 			echo "$2" > "$ACTIVE_FILE"
 			cli_restart restart
 		fi ;;
+	model-delete) model_delete "$2" "$3" ;;
+	models) list_models; list_extras ;;
 	start) cli_restart start ;;
 	stop)  rc-service llama-server stop >/dev/null 2>&1 || moraine-llama-cancel --quiet ;;
 	boot)
@@ -3826,7 +4100,7 @@ cli_main() {
 		local err
 		err=$(gen_swap_yaml "$(profile_active)") || { echo "$err" >&2; return 1; }
 		write_swap_conf "$(profile_active)" ;;
-	*) echo "usage: moraine-setup cli list|activate NAME|start|stop|boot on|off|bench|speedtest|state|mode single|swap|swap-refresh" >&2; return 64 ;;
+	*) echo "usage: moraine-setup cli list|activate NAME|models|model-delete PATH [profiles]|start|stop|boot on|off|bench|speedtest|state|mode single|swap|swap-refresh" >&2; return 64 ;;
 	esac
 }
 

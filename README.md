@@ -19,7 +19,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 0.9.5, early and experimental. It boots, it loads
+> **Status:** version 1.0, and still experimental. It boots, it loads
 > models, it answers questions. Occasionally it answers them *correctly*.
 > Rough edges are included free of charge.
 > [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are
@@ -93,7 +93,7 @@ bookshelf.
 
 6. **Get a model and create a profile.** Two ways, same result:
    - in a browser: `http://<box>:8081/`, page *Models*, then *New profile*
-   - in a terminal: `moraine-setup`, *Get models*, then *New profile*
+   - in a terminal: `moraine-setup`, *Models*, then *New profile*
 
    Not sure which model? [There is a table for that](#which-model-which-engine).
    Already have one? Upload it on the admin page or copy it over (`/models`
@@ -165,13 +165,13 @@ llama.cpp**, the default.
 | [PreonStar](https://github.com/Trecto34/PreonStar) | QuarkStar's fork with even more BC-250 tuning and its own weight format, BCQ |
 
 These models are one click away in the download lists (*Models* on the admin
-page, *Get models* in `moraine-setup`):
+page and in `moraine-setup`):
 
 | Model | Engine | Download | Speed | Drive |
 |---|---|---|---|---|
 | **Qwen4-35B-A3B** (BCQ) | PreonStar | 26 GB | ~105 tokens/s, ~150 with speculative decoding | NVMe: reads an 11 GB table while it runs |
 | **Inkling 2 Mini** | PreonStar | 11-14 GB | ~84 tokens/s (llama.cpp: ~47) | Any |
-| **Muse Glimmer 1.5 30B** | QuarkStar, llama.cpp | 13 GB | ~24 tokens/s, ~32 with its draft head (QuarkStar) | Any |
+| **Muse Glimmer 1.5 30B** | QuarkStar, llama.cpp, PreonStar (BCQ) | 13-15 GB | ~24 tokens/s, ~32 with its draft head (QuarkStar) | Any |
 | **Qwen3.8-27B** | QuarkStar, PreonStar | 10-12 GB | - | Any |
 | **Qwen3.6-35B-A3B** (Q2) | QuarkStar, PreonStar | 12 GB | - | Any |
 | **NemoChonk-Nano 95B** | llama.cpp-bc250 | 41-53 GB | up to 28 tokens/s | NVMe, really |
@@ -255,6 +255,9 @@ mixture-of-experts model, NVMe mode.
   Moraine then goes looking for models on all of them, however deep they are
   buried, and knows its way around LM Studio, Ollama and Hugging Face cache
   folders. Run a model from where it is, or copy it over.
+- **Deleting is a button, too.** It shows what goes and which profiles use it,
+  and asks first. Models that Ollama or a Hugging Face cache looks after are
+  left to their owners.
 - **Vocabulary pruning.** Most of a modern vocabulary is scripts you'll never
   type. `moraine-prune-vocab` writes a copy of a model that keeps only
   English (or Latin-script) tokens: no requantization, every surviving row
@@ -269,7 +272,7 @@ On port 8081, for the days SSH feels like effort:
 | Page | What's there |
 |---|---|
 | **Dashboard** | Server state, API address, GPU memory, temperature, RAM, disk, and your profiles. Loading a model shows a progress bar with throughput and time left |
-| **Models** | Everything found on every drive, downloads, Hugging Face search, upload from the browser, vocabulary pruning |
+| **Models** | Everything found on every drive, downloads, Hugging Face search, upload from the browser, vocabulary pruning, deleting |
 | **Drives** | What is plugged in, how full it is, and whether Moraine may write to it |
 | **Hardware** | Compute units, clocks and thermal limits, the GPU memory pool, GPU test and report, benchmark, drive speed test |
 | **System** | Updates, appearance, password, reboot |
@@ -296,7 +299,8 @@ Because nobody's first instinct at 11 p.m. is to hand-edit `/etc/conf.d`.
 - **Memory math done for you**, read straight from the GGUF metadata. It
   understands GQA, sliding-window, hybrid (Qwen3-Next style) and MLA models,
   so it won't have a panic attack over KV cache that doesn't exist.
-- **The settings people change**: KV cache precision, context length,
+- **The settings people change**: KV cache precision (including QuarkStar's
+  hybrid layout, for the models that have one), context length,
   micro-batch, slots, flash attention, reasoning on/off, vision projector,
   web UI.
 - **Two dozen advanced llama.cpp options** (unload when idle, MoE experts on
@@ -527,16 +531,19 @@ Short, important, mildly stern.
 
 ## What's new
 
-**0.9.5**, the one about security. **Please update**: up to 0.9.4, a web page
-you visited could send commands to the admin page behind your back, and a
-crafted profile could run anything as root.
+**1.0.** The number is round, the board is still square.
 
-- **A real login for the admin page**, and a check on every form that it came
-  from you.
-- **Profiles are data now**, never code, and picky about what goes in.
-- **A normal user account.** You log in as `moraine`; downloads, model files
-  and the web server no longer run as root.
-- Newer llama.cpp, QuarkStar, PreonStar and base system.
+- **Delete models from the menus**, with or without the profiles that use
+  them. Projectors, draft heads and half-finished downloads too.
+- **QuarkStar's hybrid KV cache.** For Qwen4 it takes about a third less memory
+  than before, and for Inkling 2 Mini a quarter less, at long contexts.
+- **Muse Glimmer 1.5 on PreonStar**, as a BCQ folder.
+- **A new profile keeps its settings** when you pick the model last. Thanks to
+  @mix3d for the fix.
+- Newer llama.cpp, QuarkStar, PreonStar, llama-swap and base system.
+
+Coming from 0.9.4 or older? Then you are also getting
+[0.9.5](CHANGELOG.md), the security release, and you want it.
 
 The full story, and every release before it, is in the
 [changelog](CHANGELOG.md).
@@ -548,11 +555,11 @@ The full story, and every release before it, is in the
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
 | Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with Moraine's rebase of the [BC-250 40 CU unlock](https://github.com/duggasco/bc250-40cu-unlock) (WGP masks, checks and logging added) |
 | GPU driver | Mesa 26.3.3, RADV only, built without LLVM |
-| llama.cpp | [b13734](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
+| llama.cpp | [b13816](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
 | llama.cpp-bc250 | [rev 42](https://github.com/hojnikb/llama.cpp-bc250) (llama.cpp b13666 + BC-250 patches: NVMe mode, fused Inkling ops): `llama-server-bc250`, `llama-bench-bc250` |
-| QuarkStar | Commit [`81eafcd`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
-| PreonStar | Commit [`3e74650`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
-| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v286 (upstream release binary) |
+| QuarkStar | Commit [`22ce051`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
+| PreonStar | Commit [`3f0f23a`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
+| Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v287 (upstream release binary) |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch, commit `34cea69` + 3 patches |
 | Monitoring | [amdgpu_top](https://github.com/Umio-Yasuno/amdgpu_top) (from Alpine edge/testing) |

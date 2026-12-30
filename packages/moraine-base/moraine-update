@@ -189,7 +189,9 @@ cmd_install() {   # [--force]
 	fi
 	mkdir -p "$RUN"
 	setstate starting "starting"
-	setsid "$0" job </dev/null >/dev/null 2>&1 &
+	# (the terminal may close before setsid has run: "ssh -t box doas
+	# moraine-update install")
+	( trap '' HUP; exec setsid "$0" job </dev/null >/dev/null 2>&1 ) &
 	echo "started; follow with: moraine-update status"
 }
 

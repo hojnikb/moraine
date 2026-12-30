@@ -101,7 +101,8 @@ button:hover,.btn:hover{border-color:var(--acc)}
 button:active,.btn:active{transform:translateY(1px)}
 button.p,.btn.p{background:linear-gradient(120deg,var(--acc),color-mix(in srgb,var(--acc) 72%,var(--acc2)));border-color:transparent;color:var(--accfg);box-shadow:var(--glow)}
 button.p:hover,.btn.p:hover{filter:brightness(1.07)}
-button.quiet{background:none;border-color:transparent;color:var(--mut)}button.quiet:hover{color:var(--bad)}
+button.quiet,a.btn.quiet{background:none;border-color:transparent;color:var(--mut)}button.quiet:hover,a.btn.quiet:hover{color:var(--bad)}
+button.danger{background:var(--bad);border-color:var(--bad);color:var(--card);font-weight:600}
 :focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 form.i{display:inline}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
