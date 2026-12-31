@@ -1,0 +1,20 @@
+#!/bin/sh
+# engines/plan INDEX [ENGINE...]   Which engines have an upstream version that
+# INDEX (the published engines.idx, may be missing) doesn't list yet? Prints a
+# JSON list for the workflow's matrix. With FORCE=1: all that were named.
+set -eu
+. "$(dirname "$0")/lib.sh"
+idx=${1:?usage: engines/plan INDEX [ENGINE...]}; shift
+[ $# -gt 0 ] || set -- $ENGINES
+out=
+for e; do
+	engine_pkg "$e" >/dev/null
+	if ! v=$("$(dirname "$0")/bump" --latest "$e"); then echo "$e: upstream did not answer, skipped" >&2; continue; fi
+	v=${v%% *}
+	if [ "${FORCE:-}" != 1 ] && [ -f "$idx" ] && cut -d'|' -f1,2 "$idx" | grep -qxF "$e|$v"; then
+		echo "$e: $v is published" >&2; continue
+	fi
+	echo "$e: $v to build" >&2
+	out="$out${out:+,}\"$e\""
+done
+echo "[$out]"

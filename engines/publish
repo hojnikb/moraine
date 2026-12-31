@@ -1,0 +1,53 @@
+#!/bin/sh
+# engines/publish FOLDER: put the packs in FOLDER (*.tar.xz with their *.idx)
+# on the pre-release "engines" and update its index. Run by the workflow;
+# needs gh, and GH_REPO, GH_TOKEN and COMMIT in the environment. With
+# ENGINE_SIGNING_KEY (a PEM private key) the index is signed.
+#
+# The index goes last: until then boards see the old one, whose packs are
+# still there. Packs that dropped out of the index are deleted after that.
+set -eu
+. "$(dirname "$0")/lib.sh"
+new=${1:?usage: engines/publish FOLDER} here=$(dirname "$0")
+[ -d "$new" ] && ls "$new"/*.idx >/dev/null 2>&1 || { echo "no new packs"; exit 0; }
+umask 077
+W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+
+# what the index says about a file must be true: the packs come from jobs
+# that ran other people's code
+: > "$W/new.idx"
+for i in "$new"/*.idx; do
+	[ "$(wc -l < "$i")" = 1 ] || die "$i: one line expected"
+	IFS='|' read -r e ver epoch alp size sum file commit < "$i"
+	engine_pkg "$e" >/dev/null
+	printf '%s\n' "$ver" | grep -qE '^[A-Za-z0-9._-]{1,40}$' || die "$i: bad version"
+	printf '%s|%s|%s|%s|%s|%s\n' "$epoch" "$alp" "$size" "$sum" "$commit" "$file" |
+		grep -qE '^[0-9]{9,11}\|[0-9]+\.[0-9]+\|[0-9]{1,10}\|[0-9a-f]{64}\|[0-9a-f]{40}\|[a-z0-9]+-[A-Za-z0-9._-]+\.tar\.xz$' || die "$i: malformed"
+	[ "$file" = "$e-$ver.tar.xz" ] && [ "${i##*/}" = "$e-$ver.idx" ] || die "$i: names don't match"
+	[ "$epoch" -le $(( $(date +%s) + 86400 )) ] || die "$i: from the future"
+	[ "$(stat -c %s "$new/$file")" = "$size" ] && [ "$(sha256sum "$new/$file" | cut -d' ' -f1)" = "$sum" ] || die "$file: size or checksum is wrong"
+	cat "$i" >> "$W/new.idx"
+done
+
+if ! gh release view engines >/dev/null 2>&1; then
+	gh release create engines --prerelease --latest=false --target "$COMMIT" --title "Engine packs" \
+		--notes "Newer builds of the inference engines, made automatically from their latest versions. You don't need to download anything here: boards with Moraine 1.1 or newer offer them under System, Engines. They were checked to start and to know Moraine's options, but not on a BC-250."
+fi
+: > "$W/old.idx"
+if gh release view engines --json assets --jq '.assets[].name' | grep -qx engines.idx; then
+	gh release download engines --pattern engines.idx --output "$W/old.idx" --clobber
+fi
+"$here/index" "$W/old.idx" "$W/new.idx" > "$W/engines.idx"
+if [ -n "${ENGINE_SIGNING_KEY:-}" ]; then
+	printf '%s\n' "$ENGINE_SIGNING_KEY" > "$W/key"
+	"$here/index" --sign "$W/key" "$W/engines.idx" > "$W/signed"; mv "$W/signed" "$W/engines.idx"
+	rm -f "$W/key"
+	[ -f "$here/key.pub.pem" ] || echo "note: engines/key.pub.pem is not in the repository, so boards don't check the signature" >&2
+elif [ -f "$here/key.pub.pem" ]; then
+	die "engines/key.pub.pem is there but the secret ENGINE_SIGNING_KEY is not: boards would refuse this index"
+fi
+
+cut -d'|' -f7 "$W/new.idx" | while read -r f; do gh release upload engines "$new/$f" --clobber; done
+gh release upload engines "$W/engines.idx" --clobber
+"$here/index" --drop "$W/old.idx" "$W/engines.idx" | while read -r f; do gh release delete-asset engines "$f" --yes || :; done
+cat "$W/engines.idx"

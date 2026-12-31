@@ -1,0 +1,83 @@
+#!/bin/sh
+# engines/bump ENGINE [REF]       set the recipe in packages/ to upstream's
+#                                 newest version (or REF: a tag for llama, a
+#                                 commit for the others)
+# engines/bump --latest ENGINE    only print "version epoch commit"
+#
+# "Newest" is the last release tag for llama.cpp, the last commit for
+# QuarkStar and PreonStar, and for llama.cpp-bc250 the last commit that
+# changed its patches (the rest of that repository is scripts and notes).
+# Needs git and jq.
+set -eu
+. "$(dirname "$0")/lib.sh"
+only=; [ "${1:-}" = --latest ] && { only=1; shift; }
+e=${1:?usage: engines/bump [--latest] ENGINE [REF]} ref=${2:-}
+r=$(engine_recipe "$e") url=$(engine_url "$e")
+case $ref in *[!A-Za-z0-9._/-]*|-*) die "bad ref: $ref" ;; esac
+
+G=$(mktemp -d); trap 'rm -rf "$G"' EXIT
+git init -q "$G"
+g() { git -C "$G" "$@"; }
+g remote add origin "$url"
+g config remote.origin.promisor true
+g config remote.origin.partialclonefilter blob:none
+get() { g fetch -q --depth 1 --filter=blob:none origin "$1" && g rev-parse FETCH_HEAD; }
+short() { printf %s "$1" | cut -c1-7; }
+set_var() { grep -q "^$1=" "$r" || die "$r has no $1"; sed -i "s|^$1=[^ ]*|$1=$2|" "$r"; }
+
+case $e in
+llama)
+	tag=$ref
+	[ -n "$tag" ] || tag=$(git ls-remote --tags --refs "$url" 'b[0-9]*' | sed -n 's#.*refs/tags/\(b[0-9]*\)$#\1#p' | sort -t b -k 2 -n | tail -n1)
+	case $tag in b[0-9]*) ;; *) die "no release tag found ($tag)" ;; esac
+	c=$(get "refs/tags/$tag") ver=$tag ;;
+bc250)
+	c=$(get "${ref:-HEAD}")
+	if [ -z "$ref" ]; then
+		old=$(var "$r" _forkcommit); get "$old" >/dev/null
+		if [ "$(g rev-parse "$c:patches")" = "$(g rev-parse "$old:patches")" ]; then
+			[ -n "$only" ] && engine_pinned "$e" || echo "$e: nothing newer than $(engine_pinned "$e" | cut -d' ' -f1)"
+			exit 0
+		fi
+	fi
+	rev=$(g show "$c:VERSION" | head -n1 | tr -cd '0-9.') tag=$(g show "$c:patches/BASE" | cut -d' ' -f1)
+	case $rev in [0-9]*) ;; *) die "no VERSION in $url" ;; esac
+	case $tag in b[0-9]*) ;; *) die "no patches/BASE in $url" ;; esac
+	ver=rev$rev ;;
+*)
+	c=$(get "${ref:-HEAD}")
+	day=$(TZ=UTC0 git -C "$G" show -s --date=format-local:%Y%m%d --format=%cd "$c")
+	ver=$day-$(short "$c") ;;
+esac
+epoch=$(g show -s --format=%ct "$c")
+[ -n "$only" ] && { echo "$ver $epoch $c"; exit 0; }
+[ "$(engine_pinned "$e")" = "$ver $epoch $c" ] && { echo "$e: already at $ver"; exit 0; }
+
+# both llama.cpp recipes build the Shaderc their llama.cpp release asks for
+shaderc() {   # llama.cpp commit (in G)
+	local j k v
+	j=$(g show "$1:ggml/src/ggml-vulkan/cmake/shaderc/sources.json") || die "no shaderc sources.json"
+	for k in shaderc glslang spirv-tools spirv-headers; do
+		v=$(printf %s "$j" | jq -r --arg k "$k" '.[$k].url' | sed 's#.*/##')
+		case $v in ''|*[!0-9a-f]*) die "no $k revision in sources.json" ;; esac
+		set_var "_$(printf %s "$k" | tr -d -)" "$v"
+	done
+}
+case $e in
+llama)
+	shaderc "$c"
+	set_var _tag "$tag"; set_var _commit "$c"; set_var pkgver "0.0.${tag#b}" ;;
+bc250)
+	g remote add llama https://github.com/ggml-org/llama.cpp
+	g config remote.llama.promisor true; g config remote.llama.partialclonefilter blob:none
+	g fetch -q --depth 1 --filter=blob:none llama "refs/tags/$tag"
+	shaderc "$(g rev-parse FETCH_HEAD)"
+	set_var _tag "$tag"; set_var _rev "$rev"; set_var _forkcommit "$c"; set_var pkgver "$rev" ;;
+*)
+	set_var _commit "$c"; set_var _date "$day" ;;
+esac
+set_var _epoch "$epoch"
+# checksums of the new sources: pinned by the next build
+awk '/^sha512sums="/ { print "sha512sums=\"\""; if ($0 !~ /^sha512sums=".*"$/) s = 1; next } s { if (/"$/) s = 0; next } { print }' "$r" > "$r.new"
+cat "$r.new" > "$r"; rm -f "$r.new"
+echo "$e: now $ver"

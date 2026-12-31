@@ -9,3 +9,5 @@ authorized_keys
 root-password
 # notes for AI coding assistants are kept out of the repository
 CLAUDE.md
+# private key of the engine packs
+engine-key.pem

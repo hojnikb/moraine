@@ -17,12 +17,13 @@
 # revisions in ggml/src/ggml-vulkan/cmake/shaderc/sources.json, put
 # together as a Shaderc checkout (GGML_VULKAN_SHADERC_SOURCE_DIR).
 #
-# Bumping: set _rev/_forkcommit to the fork's commit, _tag to its
-# patches/BASE, the Shaderc commits to that release's sources.json, and
-# reset sha512sums.
+# Bumping: engines/bump bc250 [COMMIT]. It sets _rev, _forkcommit and _epoch,
+# _tag from the fork's patches/BASE, the Shaderc commits from that release's
+# sources.json, and resets sha512sums.
 _tag=b13666
 _rev=42
 _forkcommit=1249c9e7cbfc796f937d2feee07f779ac5ba6269
+_epoch=1798061838   # time of that commit (engine updates compare it)
 _shaderc=b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc
 _glslang=e1b562a8bed273a02f30b59b66a5d499793cede5
 _spirvtools=ef96ed763b43b59b33b31b362f09a02b729fa1c9

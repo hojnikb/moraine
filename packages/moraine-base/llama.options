@@ -1,0 +1,35 @@
+# What Moraine passes to llama-server, one test per line (engine-check)
+--host 127.0.0.1 --port 8080 -c 8192
+-ngl 999 -fa on -np 1 -ub 512 -lm dio -lzm on --cache-ram 0 --jinja --no-webui
+-fa off -lm none
+-fa auto -lm mmap
+-ctk q8_0 -ctv q8_0
+-ctk q5_1 -ctv q5_1
+-ctk q4_0 -ctv q4_0
+-ctk f16 -ctv f16
+-a name
+--mmproj /nonexistent-mmproj.gguf
+-rea on
+-rea off
+-ctxcp 4
+--temp 0.7
+--sleep-idle-seconds 600
+--no-kv-offload
+--swa-full
+--no-mmproj-offload
+--n-cpu-moe 4
+--kv-unified
+--no-kv-unified
+--cache-reuse 256
+--context-shift
+--no-context-shift
+--reasoning-budget 1024
+-n 512
+--top-k 40 --top-p 0.95 --min-p 0.05 --repeat-penalty 1.1 --presence-penalty 0.1 --seed 1
+-t 6 --prio 2
+--warmup
+--no-warmup
+--rope-scaling yarn
+--fit-target 512
+--metrics
+--timeout 600

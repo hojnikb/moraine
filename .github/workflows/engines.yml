@@ -1,0 +1,119 @@
+# Engine packs: when QuarkStar, PreonStar, llama.cpp or llama.cpp-bc250 has a
+# new version, build it with the recipe in packages/ and put it on the
+# pre-release "engines". Boards with Moraine 1.1 or newer offer it to their
+# owner (moraine-engine). System updates look at the latest full release and
+# never see this one.
+#
+# Nothing is published that doesn't start or no longer knows the options
+# Moraine uses (packages/moraine-base/engine-check). There is no GPU here:
+# whether the answers are any good only a board can tell, and it can go back.
+#
+# The jobs that run other people's code have no secrets and can't write to
+# the repository. Only "publish" can; it runs nothing but this repository's
+# scripts.
+#
+# Secret ENGINE_SIGNING_KEY (optional, see engines/README.md): signs the index.
+name: Engine packs
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  # when the pipeline itself changes (only versions that are not published yet
+  # are built)
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/engines.yml"
+      - "engines/**"
+      - "packages/moraine-base/engine-check"
+      - "packages/moraine-base/*.options"
+  workflow_dispatch:
+    inputs:
+      engines:
+        description: "Engines (llama bc250 q36 p36), empty = all"
+        default: ""
+      force:
+        description: "Build even if the version is published already"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: engine-packs
+
+jobs:
+  plan:
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'hojnikb/moraine'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      engines: ${{ steps.plan.outputs.engines }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          WANTED: ${{ inputs.engines }}
+          FORCE: ${{ inputs.force && '1' || '' }}
+          INDEX_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/engines/engines.idx
+        run: |
+          curl -fsSL --retry 3 -o engines.idx "$INDEX_URL" || echo "nothing published yet"
+          # split on purpose; the script checks the names
+          # shellcheck disable=SC2086
+          list=$(./engines/plan engines.idx $WANTED)
+          echo "engines=$list" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.engines != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false        # one engine that doesn't build is no reason to hold back the others
+      matrix:
+        engine: ${{ fromJSON(needs.plan.outputs.engines) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./engines/bump "$ENGINE"
+        env:
+          ENGINE: ${{ matrix.engine }}
+      - run: sudo ./build.sh engine "$ENGINE"
+        env:
+          ENGINE: ${{ matrix.engine }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-${{ matrix.engine }}
+          path: work/out/engines/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    needs: [plan, build]
+    # also when some of the builds failed
+    if: ${{ !cancelled() && needs.plan.outputs.engines != '' && needs.plan.outputs.engines != '[]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: engine-*
+          path: new
+          merge-multiple: true
+      - run: ./engines/publish new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+          ENGINE_SIGNING_KEY: ${{ secrets.ENGINE_SIGNING_KEY }}

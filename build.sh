@@ -1,7 +1,7 @@
 #!/bin/sh
 # Moraine: build a minimal Alpine-based LLM inference image for the AMD BC-250.
 #
-#   ./build.sh [all|builder|packages|rootfs|image|shell|clean]
+#   ./build.sh [all|builder|packages|rootfs|image|release|engine|shell|clean]
 #
 # Runs on any x86_64 Linux host as root (it uses chroot and bind mounts).
 # Everything happens inside an Alpine builder chroot under ./work, so the host
@@ -181,6 +181,13 @@ write_generated_config() {
 		UUID=$ESP_UUID  /boot/efi  vfat  noauto,umask=0077,utf8  0 2
 	EOF
 	printf 'UPDATE_REPO=%s\n' "${UPDATE_REPO:-hojnikb/moraine}" > "$T/etc/moraine/update.conf"
+	# which engines this system comes with (moraine-engine compares)
+	local e
+	mkdir -p "$T/usr/share/moraine/engines"
+	for e in llama bc250 q36 p36; do
+		engine_info "$e" > "$T/usr/share/moraine/engines/$e.info" || die "no version for engine $e"
+	done
+	[ -f "$HERE/engines/key.pub.pem" ] && install -m644 "$HERE/engines/key.pub.pem" "$T/usr/share/moraine/engine-key.pem"
 	# USB drives plugged in while running: mounted by moraine-drives
 	sed -i 's#^\(sd\[a-z\].*\)\*/lib/mdev/persistent-storage#\1*/lib/mdev/moraine-storage#' "$T/etc/mdev.conf"
 	grep -q '^sd.*moraine-storage' "$T/etc/mdev.conf" || die "/etc/mdev.conf: no sd line to hook"
@@ -460,6 +467,47 @@ stage_release() {
 }
 
 # --------------------------------------------------------------------------
+# An engine pack: one engine on its own, for boards that want a newer one
+# than their Moraine came with (moraine-engine). It holds the files of the
+# engine's package under their usual paths, plus engine.info. Written to
+# work/out/engines/ with its line for the index (engines/index). Usually run
+# by .github/workflows/engines.yml.
+engine_info() {   # engine -> the lines of engine.info (without ALPINE)
+	( set -- "$1"; . "$HERE/engines/lib.sh"; TOP=$HERE
+	  set -- "$1" $(engine_pinned "$1")
+	  [ $# = 4 ] || exit 1
+	  printf 'ENGINE=%s\nVERSION=%s\nEPOCH=%s\nCOMMIT=%s\n' "$@" )
+}
+stage_engine() {   # engine
+	local e=${1:-} pkg info ver epoch commit alp d f out="$OUT/engines"
+	info=$(engine_info "$e") || die "unknown engine: $e"
+	pkg=$(. "$HERE/engines/lib.sh"; engine_pkg "$e")
+	stage_packages "$pkg"
+	log "Engine pack: $e"
+	ver=$(printf '%s\n' "$info" | sed -n 's/^VERSION=//p')
+	epoch=$(printf '%s\n' "$info" | sed -n 's/^EPOCH=//p')
+	commit=$(printf '%s\n' "$info" | sed -n 's/^COMMIT=//p')
+	alp=$(cut -d. -f1,2 "$B/etc/alpine-release")
+	d=/build/pack-$e
+	rm -rf "$B/build/pack-$e"; mkdir -p "$B/build/pack-$e/root" "$out"
+	bchroot "apk extract --allow-untrusted --destination $d/root \$(ls -t /repo/build/$ARCH/$pkg-[0-9]*.apk | head -n1)" >/dev/null
+	rm -rf "$B/build/pack-$e/root/etc"      # settings belong to the system
+	printf '%s\nALPINE=%s\n' "$info" "$alp" > "$B/build/pack-$e/root/engine.info"
+	# does it start, and does it know Moraine's options? As nobody: this is
+	# the first time the new version runs
+	cp "$HERE/packages/moraine-base/engine-check" "$HERE/packages/moraine-base/$e.options" "$B/build/pack-$e/"
+	bchroot "apk add -q vulkan-loader libssl3 libcrypto3 libstdc++ su-exec && chmod 755 $d/engine-check && HOME=/tmp su-exec nobody sh $d/engine-check $d/root $e $d/$e.options" ||
+		die "$e $ver does not pass the check"
+	f="$e-$ver.tar.xz"
+	tar -C "$B/build/pack-$e/root" --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" \
+		-cf - . | xz -9 -T0 > "$out/$f"
+	printf '%s|%s|%s|%s|%s|%s|%s|%s\n' "$e" "$ver" "$epoch" "$alp" "$(stat -c %s "$out/$f")" \
+		"$(sha256sum "$out/$f" | cut -d' ' -f1)" "$f" "$commit" > "$out/$e-$ver.idx"
+	rm -rf "$B/build/pack-$e"
+	cat "$out/$e-$ver.idx"
+}
+
+# --------------------------------------------------------------------------
 [ -n "${BC250_SOURCE_ONLY:-}" ] && return 0 2>/dev/null
 [ "$(id -u)" = 0 ] || die "must run as root (chroot + bind mounts)"
 
@@ -469,8 +517,9 @@ case "${1:-all}" in
 	rootfs)   stage_builder; stage_rootfs ;;
 	image)    stage_image ;;
 	release)  stage_release ;;
+	engine)   shift; stage_builder; stage_engine "$@" ;;
 	all)      stage_builder; stage_packages; stage_rootfs; umount_all; stage_image ;;
 	shell)    builder_mounts; chroot "$B" /bin/sh -l ;;
 	clean)    umount_all; rm -rf "$WORK" ;;
-	*)        die "usage: $0 [all|builder|packages|rootfs|image|release|shell|clean]" ;;
+	*)        die "usage: $0 [all|builder|packages|rootfs|image|release|engine NAME|shell|clean]" ;;
 esac

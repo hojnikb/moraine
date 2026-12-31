@@ -1,0 +1,60 @@
+#!/bin/sh
+# engine-check ROOT ENGINE [OPTIONS-FILE]: does this build of an engine start
+# on this system, and does it still know every option Moraine uses?
+#
+# ROOT is the folder a pack was unpacked to ("" = the system's own engine).
+# Needs no GPU and no model: every line of the options file is tried with a
+# model that doesn't exist, and what the engine complains about tells. Run by
+# the build on GitHub before a pack is published, and by moraine-engine
+# before a board switches to one. Prints the first problem.
+root=$1 e=$2 opts=${3:-/usr/share/moraine/engines/$2.options}
+[ -r "$opts" ] || { echo "no option list for $e"; exit 1; }
+case $e in
+llama) bin=$root/usr/bin/llama-server bench=$root/usr/bin/llama-bench share=/ base= ;;
+bc250) bin=$root/usr/lib/llama.cpp-bc250/llama-server bench=$root/usr/lib/llama.cpp-bc250/llama-bench share=/ base= ;;
+q36)   bin=$root/usr/bin/q36-server bench=$root/usr/bin/q36-bench share=$root/usr/share/quarkstar base=--vulkan ;;
+p36)   bin=$root/usr/bin/p36-server bench=$root/usr/bin/p36-bench share=$root/usr/share/preonstar base=--vulkan ;;
+*) echo "unknown engine $e"; exit 1 ;;
+esac
+for f in "$bin" "$bench"; do [ -x "$f" ] || { echo "${f##*/} is missing"; exit 1; }; done
+if [ "$share" != / ]; then
+	ls "$share"/vulkan/*.spv >/dev/null 2>&1 || { echo "its shaders are missing"; exit 1; }
+	export P36_SHADER_DIR="$share"
+fi
+cd "$share" || exit 1
+export HOME=${HOME:-/tmp}
+
+try() {   # options...  sets out, rc
+	out=$(timeout 60 "$bin" $base "$@" -m /nonexistent.gguf 2>&1 </dev/null); rc=$?
+}
+try
+case $rc in
+0)   echo "it did not notice that the model is missing"; exit 1 ;;
+126|127) echo "it does not start on this system${out:+: $(printf '%s' "$out" | tail -n1)}"; exit 1 ;;
+124|143) echo "it hangs at start"; exit 1 ;;
+132) echo "it was built for another processor"; exit 1 ;;
+13[0-9]) echo "it crashes at start (signal $((rc - 128)))"; exit 1 ;;
+esac
+refused() {   # did the last try end in a complaint about the options?
+	case $rc in 124|143|126|127|13[0-9]) return 0 ;; esac
+	case $e in
+	llama|bc250) printf '%s\n' "$out" | grep -qiE 'invalid argument|invalid parameter|unknown (argument|value)|error while handling argument|unsupported' ;;
+	*) [ "$rc" = 2 ] ;;
+	esac
+}
+# This only means something if a wrong option is noticed
+try --moraine-no-such-option
+refused || { echo "it accepts any option, so it can't be checked"; exit 1; }
+
+n=0
+while IFS= read -r l || [ -n "$l" ]; do
+	case $l in ''|'#'*) continue ;; esac
+	n=$((n + 1))
+	try $l
+	refused && {
+		# the engine's own words, without the log prefix
+		out=$(printf '%s\n' "$out" | grep -iE 'invalid|unknown|unsupported|missing|error' | head -n1 | sed 's/^.*\(error\|server\): *//' | cut -c1-80)
+		echo "it refuses an option that Moraine uses (${out:-$l})"; exit 1; }
+done < "$opts"
+[ $n -gt 0 ] || { echo "the option list for $e is empty"; exit 1; }
+exit 0

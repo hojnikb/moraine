@@ -1,0 +1,30 @@
+#!/bin/sh
+# engines/index OLD NEW...   Merge the index lines of new packs into the
+# published index and print the result. The last KEEP (3) versions of each
+# engine stay, so that boards can go back.
+# engines/index --drop BEFORE AFTER   Files listed in BEFORE but not in AFTER.
+# engines/index --sign KEY INDEX      Print INDEX with a signature line.
+#
+# One line per pack, newest first within an engine:
+#   engine|version|epoch|alpine|size|sha256|file|commit
+# and, if there is a key, as the last line:
+#   sig|BASE64      (openssl dgst -sha256 over the lines before it)
+set -eu
+. "$(dirname "$0")/lib.sh"
+lines() { [ -f "$1" ] && grep -E '^(llama|bc250|q36|p36)\|' "$1" || :; }
+case ${1:-} in
+--drop)
+	lines "$2" | cut -d'|' -f7 | while read -r f; do lines "$3" | cut -d'|' -f7 | grep -qxF "$f" || echo "$f"; done
+	exit 0 ;;
+--sign)
+	t=$(mktemp); trap 'rm -f "$t"' EXIT
+	lines "$3" > "$t"
+	cat "$t"
+	printf 'sig|%s\n' "$(openssl dgst -sha256 -sign "$2" "$t" | openssl base64 -A)"
+	exit 0 ;;
+esac
+old=${1:?usage: engines/index OLD NEW...}; shift
+# new lines first: a pack that was built again replaces the old one
+{ for f; do lines "$f"; done; lines "$old"; } |
+	awk -F'|' 'NF == 8 && !s[$1 "|" $2]++' | sort -t'|' -k1,1 -k3,3nr |
+	awk -F'|' -v keep="${KEEP:-3}" 'n[$1]++ < keep'

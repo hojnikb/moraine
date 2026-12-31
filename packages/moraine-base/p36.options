@@ -1,0 +1,18 @@
+# What Moraine passes to p36-server, one test per line (engine-check)
+--host 127.0.0.1 --port 8080 -c 8192
+-ctk q8_0 -ctv q4_0
+-ctk f16 -ctv f16
+-ctk q4_0 -ctv q4_0
+-ctk f16 -ctv q8_0
+--mtp /nonexistent-draft.gguf
+--mtp /nonexistent-draft.gguf --mtp-draft 2
+--mtp-draft 5 --mtp-margin 1.0
+--ssd-streaming
+--ssd-streaming --ssd-streaming-cache-experts 512
+--ssd-streaming --ssd-streaming-cache-experts 4GB
+--prefill-chunk 512
+--batched-session 2
+--warm-weights
+--kv-disk-dir /tmp/engine-check-kv --kv-disk-space-mb 2048
+--vision /nonexistent-vision.gguf
+--api-key-file /etc/alpine-release

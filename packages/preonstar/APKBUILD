@@ -7,11 +7,11 @@
 # Its binaries are p36-*, its shaders live in /usr/share/preonstar and its
 # state directories are ~/.p36, so it installs side by side with quarkstar.
 #
-# Pinned to a commit: the project changes daily. Bumping: set _commit and
-# _date, put a `git archive --prefix=PreonStar-$_commit/` tarball in the
-# builder's distfiles (or let abuild fetch it), and reset sha512sums.
+# Pinned to a commit: the project changes daily. Bumping: engines/bump p36
+# [COMMIT].
 _commit=3f0f23abbca9b055899bcf3fc399428bb0c36635
-_date=20261229
+_date=20261230
+_epoch=1798593236   # time of that commit (engine updates compare it)
 
 pkgname=preonstar
 pkgver=0_git$_date
