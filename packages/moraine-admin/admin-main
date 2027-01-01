@@ -16,6 +16,7 @@ MODELS=/srv/models
 SELF=/cgi-bin/admin
 DLD=/usr/libexec/moraine/moraine-download
 UPD=/usr/sbin/moraine-update
+ENGT=/usr/sbin/moraine-engine
 THEME_FILE=/etc/moraine/admin-theme
 
 # ---------------------------------------------------------------- lib ---
@@ -164,6 +165,12 @@ if [ "$REQUEST_METHOD" = GET ]; then
 		json_head
 		st=/run/moraine/update.state
 		printf '{"status":"%s","message":"%s","progress":%s}\n' "$(jstr "$(kv $st status)")" "$(jstr "$(kv $st message)")" "$(kv $st progress | grep -xE '[0-9]+' || echo 0)"
+		exit 0 ;;
+	engine)
+		# (status notices a job that died)
+		"$ENGT" status > "$TMP/eng" 2>/dev/null
+		json_head
+		printf '{"status":"%s","message":"%s","progress":%s}\n' "$(jstr "$(kv "$TMP/eng" job_status)")" "$(jstr "$(kv "$TMP/eng" job_message)")" "$(kv "$TMP/eng" job_progress | grep -xE '[0-9]+' || echo 0)"
 		exit 0 ;;
 	find)
 		json_head
@@ -339,11 +346,12 @@ EOT
 # -------------------------------------------------------- system page ---
 render_system() {
 	local f
-	render_head "System" "Updates, how this page looks, the password and the power button."
+	render_head "System" "Updates, engines, how this page looks, the password and the power button."
 	[ -n "$msg" ] && printf '<div class="msg">%s</div>\n' "$(h "$msg")"
 	cat <<EOT
 <main>
 $(update_card)
+$(engines_card)
 <section class="card wide" id="appearance"><h2>Appearance</h2>
 <form method="post" action="$SELF"><input type="hidden" name="action" value="sys-theme">
 <p class="hint">For everyone who opens this page. Pick one to try it; Save keeps it.</p>
@@ -636,6 +644,50 @@ EOT
 	cat <<EOT
 </div>
 <p class="hint">Releases come from <a href="https://github.com/$(h "$(sed -n 's/^UPDATE_REPO=//p' /etc/moraine/update.conf 2>/dev/null)")/releases" target="_blank">GitHub</a> and are installed next to the running system, with your settings, profiles, models and home folders. The new one gets one trial start; if it doesn't come up, a power cycle brings this one back.</p>
+</section>
+EOT
+}
+
+# Newer engines without a new Moraine (moraine-engine)
+engines_card() {
+	[ -x "$ENGT" ] || return 0
+	local st e n ver src bi prev latest avail job jm checked err busy=
+	st=$("$ENGT" status 2>/dev/null)
+	[ "$(upd_kv "$st" supported)" = yes ] || return 0
+	job=$(upd_kv "$st" job_status); jm=$(upd_kv "$st" job_message); checked=$(upd_kv "$st" checked); err=$(upd_kv "$st" error)
+	day() { [ "${1:-0}" -gt 0 ] 2>/dev/null && date -d "@$1" '+%-d %b' 2>/dev/null; }
+	btn() {   # action engine label question class
+		printf '<form class="i" method="post" action="%s" onsubmit="return confirm(%s)"><input type="hidden" name="action" value="%s"><input type="hidden" name="engine" value="%s"><button%s>%s</button></form> ' \
+			"$SELF" "'$4'" "$1" "$2" "${5:+ class=\"$5\"}" "$3"
+	}
+	echo '<section class="card wide" id="engines"><h2>Engines</h2>'
+	case $job in
+	done) printf '<div class="msg">%s.</div>' "$(h "$jm")" ;;
+	failed) printf '<div class="msg err">%s.</div>' "$(h "$jm")" ;;
+	?*) busy=1 ;;
+	esac
+	echo '<div id="engjob" hidden><p id="engtxt"></p><progress id="engbar" max="100" value="0"></progress></div>'
+	echo '<table class="stack"><tr><th>Engine</th><th>In use</th><th>Newest</th><th></th></tr>'
+	for e in llama bc250 q36 p36; do
+		ver=$(upd_kv "$st" "${e}_version"); [ -n "$ver" ] || continue
+		n=$(engine_label $e); src=$(upd_kv "$st" "${e}_source"); bi=$(upd_kv "$st" "${e}_builtin"); prev=$(upd_kv "$st" "${e}_previous")
+		latest=$(upd_kv "$st" "${e}_latest"); avail=$(upd_kv "$st" "${e}_available")
+		printf '<tr><td><b>%s</b></td><td>%s <span class="hint">%s%s</span></td><td>' "$n" "$(h "$ver")" "$(day "$(upd_kv "$st" "${e}_epoch")")" "$( [ "$src" = pack ] && echo ', updated' || echo ', built in')"
+		if [ "$avail" = yes ]; then printf '%s <span class="hint">%s, %s MiB</span> <span class="tag acc">new</span>' "$(h "$latest")" "$(day "$(upd_kv "$st" "${e}_latest_epoch")")" "$(( $(upd_kv "$st" "${e}_size") / 1048576 + 1 ))"
+		elif [ -n "$checked" ] && [ -z "$err" ]; then echo '<span class="tag ok">up to date</span>'; fi
+		echo '</td><td class="act">'
+		if [ -z "$busy" ]; then
+			[ "$avail" = yes ] && btn engine-update $e "Update" "Install $n $(h "$latest")? If a model runs on $n, it is loaded again with the new version; if that fails, the old one comes back." p
+			[ -n "$prev" ] && btn engine-previous $e "Back to $(h "$prev")" "Use $n $(h "$prev") again? A model that runs on it is loaded again."
+			[ "$src" = pack ] && btn engine-back $e "Back to built-in" "Use the $n that came with Moraine ($(h "$bi")) again? A model that runs on it is loaded again." quiet
+		fi
+		echo '</td></tr>'
+	done
+	cat <<EOT
+</table>
+$( [ -n "$err" ] && printf '<p class="bad">%s.</p>' "$(h "$err")")
+<div class="row">$( [ -z "$busy" ] && printf '<form class="i" method="post" action="%s"><input type="hidden" name="action" value="engine-check"><button>Look for newer engines</button></form>' "$SELF")$( [ -n "$checked" ] && printf '<span class="hint">checked %s</span>' "$(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)")</div>
+<p class="hint">Built from the engines' latest versions every night, with Moraine's recipes. Each was checked to start and to know Moraine's options, but not on a BC-250: yours is where it meets one. The engines that came with Moraine stay installed, so there is always a way back.</p>
 </section>
 EOT
 }
@@ -1634,6 +1686,18 @@ if [ "$REQUEST_METHOD" = POST ]; then
 		( "$MS" cli "$action" "$secs" > "/run/moraine/$action.txt" 2>&1 </dev/null & echo $! > "/run/moraine/$action.pid" )
 		[ "$action" = gputest ] && redirect "GPU test started ($((secs / 60)) minutes; the server is stopped meanwhile)" hardware
 		redirect "$( [ "$action" = bench ] && echo 'Benchmark started (1-3 minutes; the server is stopped meanwhile)' || echo 'Drive speed test started')" hardware ;;
+	engine-check)
+		if err=$("$ENGT" check 2>&1); then redirect "Asked GitHub for newer engines" system
+		else redirect "Not checked: $(printf %s "$err" | tail -n1)" system; fi ;;
+	engine-update|engine-back|engine-previous)
+		e=$(field "$body" engine)
+		case $e in llama|bc250|q36|p36) ;; *) redirect "Unknown engine" system ;; esac
+		case $action in
+		engine-update) err=$("$ENGT" update "$e" 2>&1) && redirect "Updating $(engine_label "$e")" system ;;
+		engine-back) err=$("$ENGT" back "$e" 2>&1) && redirect "$(printf %s "$err" | tail -n1)" system ;;
+		*) err=$("$ENGT" back "$e" previous 2>&1) && redirect "$(printf %s "$err" | tail -n1)" system ;;
+		esac
+		redirect "Not changed: $(printf %s "$err" | tail -n1 | sed 's/^moraine-engine: //')" system ;;
 	update-check)
 		"$UPD" check >/dev/null 2>&1
 		redirect "Asked GitHub for the latest release" system ;;

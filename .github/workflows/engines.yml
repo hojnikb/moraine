@@ -119,5 +119,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.sha }}
           ENGINE_SIGNING_KEY: ${{ secrets.ENGINE_SIGNING_KEY }}

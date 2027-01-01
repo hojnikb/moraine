@@ -2,7 +2,7 @@
 # disk layout (data partition, second system slot), A/B system updates
 # (moraine-update), UKI generation + kernel hook, module blacklist, status tool.
 pkgname=moraine-base
-pkgver=2.5
+pkgver=2.6
 pkgrel=0
 pkgdesc="Moraine base configuration (BC-250 LLM inference appliance)"
 url="https://github.com/hojnikb/moraine"
@@ -60,6 +60,14 @@ source="
 	llama-autostart
 	llm-ready
 	moraine-llama-cancel
+	moraine-engine
+	moraine-net
+	engine-root
+	engine-check
+	llama.options
+	bc250.options
+	q36.options
+	p36.options
 	50-moraine-uki.hook
 	moraine-blacklist.conf
 	90-moraine.sysctl
@@ -99,9 +107,17 @@ package() {
 	install -Dm755 "$srcdir"/llama-run "$pkgdir"/usr/libexec/moraine/llama-run
 	install -Dm755 "$srcdir"/llama-autostart "$pkgdir"/usr/libexec/moraine/llama-autostart
 	install -Dm755 "$srcdir"/moraine-llama-cancel "$pkgdir"/usr/sbin/moraine-llama-cancel
+	install -Dm755 "$srcdir"/moraine-engine "$pkgdir"/usr/sbin/moraine-engine
+	install -Dm755 "$srcdir"/moraine-net "$pkgdir"/usr/sbin/moraine-net
+	install -Dm755 "$srcdir"/engine-root "$pkgdir"/usr/libexec/moraine/engine-root
+	install -Dm755 "$srcdir"/engine-check "$pkgdir"/usr/libexec/moraine/engine-check
+	local e
+	for e in llama bc250 q36 p36; do
+		install -Dm644 "$srcdir"/$e.options "$pkgdir"/usr/share/moraine/engines/$e.options
+	done
 	# "ssh box moraine-update" gives a normal user a PATH without sbin
 	local c
-	for c in moraine-update moraine-drives moraine-llama-cancel moraine-gpu-report; do
+	for c in moraine-update moraine-drives moraine-llama-cancel moraine-gpu-report moraine-engine moraine-net; do
 		mkdir -p "$pkgdir"/usr/bin
 		ln -s ../sbin/$c "$pkgdir"/usr/bin/$c
 	done

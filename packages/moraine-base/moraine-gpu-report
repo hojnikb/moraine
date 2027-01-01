@@ -31,6 +31,8 @@ echo
 row "Moraine" "$(sed -n 's/^VERSION_ID=//p' /etc/os-release), kernel $(uname -r), up $(awk '{ printf "%dh%02dm", $1 / 3600, $1 % 3600 / 60 }' /proc/uptime)"
 row "Board" "$(val /sys/class/dmi/id/board_name), BIOS $(val /sys/class/dmi/id/bios_version) ($(val /sys/class/dmi/id/bios_date))"
 row "Graphics BIOS" "$( [ -n "$DEV" ] && val "$DEV/vbios_version" || echo "no BC-250 GPU found")"
+row "Engines" "$(for e in llama bc250 q36 p36; do r=$(/usr/libexec/moraine/engine-root $e 2>/dev/null)
+	printf '%s %s%s  ' $e "$(sed -n 's/^VERSION=//p' "${r:-/usr/share/moraine/engines}/$( [ -n "$r" ] && echo engine || echo $e).info" 2>/dev/null)" "${r:+ (updated)}"; done)"
 row "Compute units" "${cus:-?} running; mode ${mode:-none, this is not the patched amdgpu} (set for next boot: ${conf:-0}); masked: ${mask:-none}"
 row "Clock range" "$(key frequency-range min) to ${max:-?} MHz, throttles at ${thr:-never} C"
 row "Voltage points" "$(points "$GOV" | awk '{ printf "%s MHz/%s mV  ", $1, $2 }')"

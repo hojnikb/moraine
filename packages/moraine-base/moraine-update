@@ -363,6 +363,23 @@ merge_root_home() {   # from to
 	cp -a "$1/." "$2/"
 }
 
+# Fixed address but no DNS server: up to 1.0 an update left /etc/resolv.conf
+# behind. Fetch it from the other slot. Called by moraine-net before the
+# network starts.
+cmd_adopt_dns() {
+	layout || return 0
+	[ -n "${OTHERDEV:-}" ] || return 0
+	local o=$RUN/old-slot
+	mkdir -p "$o"
+	mount -t ext4 -o ro "$OTHERDEV" "$o" 2>/dev/null || return 0
+	if [ -f "$o$IDS" ] && grep -q '^nameserver ' "$o/etc/resolv.conf" 2>/dev/null; then
+		cat "$o/etc/resolv.conf" > /etc/resolv.conf
+		log "took over the DNS servers from slot $(echo "$OTHER" | tr a-z A-Z)"
+	fi
+	umount "$o"
+	return 0
+}
+
 # First start of an updated system whose predecessor didn't have /home on
 # the data partition (0.9): fetch accounts, homes and /root from the other
 # slot, read-only. Called by moraine-data; $1 = the new home folder.
@@ -400,7 +417,7 @@ carry_over() {
 	done
 	for f in /etc/conf.d/llama-server /etc/conf.d/moraine-gtt /etc/conf.d/moraine-admin /etc/conf.d/dropbear \
 	         /etc/modprobe.d/bc250-40cu.conf /etc/modprobe.d/bc250-disable-cu.conf \
-	         /etc/cyan-skillfish-governor-smu/config.toml /etc/hostname /etc/hosts /etc/network/interfaces \
+	         /etc/cyan-skillfish-governor-smu/config.toml /etc/hostname /etc/hosts /etc/network/interfaces /etc/resolv.conf \
 	         /etc/timezone /etc/localtime; do
 		[ -e "$f" ] || continue
 		mkdir -p "$n${f%/*}"
@@ -484,6 +501,7 @@ case ${1:-status} in
 	rollback)  cmd_rollback ;;
 	boot-done) cmd_boot_done ;;
 	adopt)     cmd_adopt "$2" ;;
+	adopt-dns) cmd_adopt_dns ;;
 	log)       tail -n "${2:-40}" "$LOG" 2>/dev/null ;;
 	*) echo "usage: moraine-update status|check|install [--force]|rollback|log" >&2; exit 64 ;;
 esac

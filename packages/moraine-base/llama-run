@@ -11,17 +11,21 @@
 #                                the engines through llama-run again
 echo 800 > /proc/self/oom_score_adj 2>/dev/null
 engine=$1; shift
+# A newer version installed by moraine-engine lives in a folder of its own,
+# with the same paths below it; nothing = the engine of this system
+root=
+case $engine in llama|bc250|q36|p36) root=$(/usr/libexec/moraine/engine-root "$engine") ;; esac
 case $engine in
 q36)
 	# QuarkStar loads its SPIR-V kernels relative to the working directory.
-	cd /usr/share/quarkstar || exit 1
-	exec /usr/bin/q36-server "$@" ;;
+	cd "$root/usr/share/quarkstar" || exit 1
+	exec "$root/usr/bin/q36-server" "$@" ;;
 p36)
 	# PreonStar finds its kernels through P36_SHADER_DIR; its state
 	# (~/.p36) stays apart from QuarkStar's (~/.q36).
-	cd /usr/share/preonstar || exit 1
-	export P36_SHADER_DIR=/usr/share/preonstar
-	exec /usr/bin/p36-server "$@" ;;
+	cd "$root/usr/share/preonstar" || exit 1
+	export P36_SHADER_DIR="$root/usr/share/preonstar"
+	exec "$root/usr/bin/p36-server" "$@" ;;
 swap)
 	# llama-swap itself is small; the engines it starts set their own
 	# score (llama-run again). Keep it below them.
@@ -30,12 +34,12 @@ swap)
 llama)
 	# Settings from Moraine 0.9 and 0.9.1, where the fork was the only
 	# llama.cpp, say "llama" for NVMe mode too; mainline doesn't know it.
-	case " $* " in *" --nvme-mode on "*) engine=bc250 ;; esac ;;
+	case " $* " in *" --nvme-mode on "*) engine=bc250; root=$(/usr/libexec/moraine/engine-root bc250) ;; esac ;;
 esac
-FORK=/usr/lib/llama.cpp-bc250/llama-server
+FORK=$root/usr/lib/llama.cpp-bc250/llama-server
 if [ "$engine" = bc250 ]; then
 	[ -x "$FORK" ] && exec "$FORK" "$@"
 	echo "llama.cpp-bc250 is not installed ($FORK)" >&2
 	exit 1
 fi
-exec /usr/bin/llama-server "$@"
+exec "$root/usr/bin/llama-server" "$@"

@@ -35,9 +35,10 @@ version, and goes back by itself if that fails.
    openssl pkey -in engine-key.pem -pubout -out engines/key.pub.pem
    ```
 
-   Commit `engines/key.pub.pem`. Put the content of `engine-key.pem` into the
-   repository secret `ENGINE_SIGNING_KEY` (*Settings → Secrets and variables →
-   Actions*), and keep a copy somewhere safe: images built with the public key
+   Put the content of `engine-key.pem` into the repository secret
+   `ENGINE_SIGNING_KEY` (*Settings → Secrets and variables → Actions*), then
+   commit `engines/key.pub.pem`; the other way round, publishing stops. Keep a
+   copy of `engine-key.pem` somewhere safe: images built with the public key
    accept only lists signed with this one. Without the two, boards check the
    checksums and trust GitHub's HTTPS.
 3. *Actions → Engine packs → Run workflow* for the first round.

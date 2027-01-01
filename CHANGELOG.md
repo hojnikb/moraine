@@ -7,6 +7,63 @@ overtaken by a newer one. The [README](README.md) describes how things work now.
 Downloads, and the releases before 0.3, are on the
 [releases page](https://github.com/hojnikb/moraine/releases).
 
+## 1.1 (1 January 2027)
+
+**Newer engines without a new Moraine**
+
+- ***System* → *Engines***, on the admin page and in `moraine-setup`, shows
+  which version of llama.cpp, llama.cpp-bc250, QuarkStar and PreonStar runs and
+  whether there is a newer one, and installs it. On the command line:
+  `moraine-engine`.
+- The packs (2 to 15 MB) are built on GitHub every night from the projects'
+  latest versions, with the recipes in `packages/`. Only what starts and knows
+  every option Moraine passes is published. They were not tried on a BC-250.
+- The list of packs is signed, and the board refuses one that isn't, or that
+  doesn't match the key in its image.
+- The board repeats that check. If a model runs on the engine, the new version
+  has to load it and answer; if it crashes or never gets there, the version from
+  before is put back and the reason shown.
+- The engines that come with Moraine are never replaced, only set aside: *Back
+  to built-in* is one click. A Moraine update with a newer engine takes over by
+  itself.
+- Packs live on the data partition (`/data/engines`), so both system slots see
+  them, and a pack only counts on the Alpine release it was built for.
+- `moraine-status` and the GPU report name the version in use.
+
+**Network settings**
+
+- `moraine-setup`, *System*, *Network*: address from the router or a fixed one,
+  DNS, and the name of the board. For VLANs, bridges and more network cards the
+  same menu starts Alpine's `setup-interfaces`, which is now part of the image
+  (as are `setup-dns` and `setup-hostname`).
+- A change has to be confirmed within three minutes, at the new address.
+  Otherwise, or if the board reboots first, the settings from before come back.
+- The fixed address is checked first: does the gateway belong to it, and does
+  another device use it already?
+- On the command line: `moraine-net`.
+- Updates now carry over `/etc/resolv.conf` too. They always kept
+  `/etc/network/interfaces`. A board whose fixed address was set by hand on 1.0
+  or older gets its DNS server back when 1.1 starts for the first time.
+
+**Fixed**
+
+- `su` failed with "must be suid to work properly" for everybody but root, and
+  so did `passwd`. The image lacked Alpine's setuid helper (`busybox-suid`).
+  On 1.0 and older, `doas apk add busybox-suid` fixes it.
+
+**Updated**
+
+- llama.cpp b13866, QuarkStar and PreonStar of 31 December. Alpine, the kernel,
+  Mesa, llama.cpp-bc250, llama-swap and the governor were already the latest.
+
+**For people who build Moraine**
+
+- `engines/bump ENGINE` points a recipe at upstream's newest version, Shaderc
+  revisions and checksums included.
+- `./build.sh engine ENGINE` builds one engine as a pack.
+- [engines/README.md](engines/README.md) has the setup of the nightly build and
+  its signature.
+
 ## 1.0 (30 December 2026)
 
 **Models**

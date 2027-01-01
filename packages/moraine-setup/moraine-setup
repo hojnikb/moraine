@@ -1697,6 +1697,9 @@ P36_SERVER=/usr/bin/p36-server
 P36_SHARE=/usr/share/preonstar
 P36_KVDIR=/var/lib/llama/p36-kv
 
+# where moraine-engine put a newer version of an engine (nothing = built in)
+ENGINE_ROOT=/usr/libexec/moraine/engine-root
+
 q36_installed() { [ -x "$Q36_SERVER" ]; }
 p36_installed() { [ -x "$P36_SERVER" ]; }
 bc250_installed() { [ -x /usr/lib/llama.cpp-bc250/llama-server ]; }
@@ -2343,10 +2346,11 @@ drive: on a USB stick that means extra writes." 0 0 0 \
 
 # --- benchmark with q36-bench / p36-bench (from the state's model and KV) ---
 q36_bench() {   # prints a short report
-	local bin share
-	bin=q36-bench share=$(star_share)
-	[ "$M_ENGINE" = p36 ] && bin=p36-bench
-	echo "$(engine_label) $bin: $(model_label "$M_PATH")  KV $M_KV"
+	local bin share root
+	root=$("$ENGINE_ROOT" "$M_ENGINE" 2>/dev/null)
+	bin=$root/usr/bin/q36-bench share=$root$(star_share)
+	[ "$M_ENGINE" = p36 ] && bin=$root/usr/bin/p36-bench
+	echo "$(engine_label) ${bin##*/}: $(model_label "$M_PATH")  KV $M_KV"
 	if [ "$Q_SSD" = on ]; then
 		# streaming (and Flash Next's one-token prefill) is slow: keep it short
 		echo "(SSD streaming: a short run, 256 tokens of context, 16 generated)"
@@ -3491,6 +3495,67 @@ Reboot now?" "System update" && { clear; reboot; exit 0; }
 	done
 }
 
+# ================================================================ engines ==
+# Newer engines without a new Moraine (moraine-engine does the work).
+ENGINE_BIN=/usr/sbin/moraine-engine
+
+engine_watch() {
+	local st
+	while :; do
+		st=$("$ENGINE_BIN" status 2>/dev/null)
+		case $(upd_kv "$st" job_status) in done|failed|"") break ;; esac
+		printf 'XXX\n%s\n%s\nXXX\n' "$(upd_kv "$st" job_progress | grep -xE '[0-9]+' || echo 99)" "$(upd_kv "$st" job_message)"
+		sleep 2
+	done | d --title "Engine update" --gauge "Starting..." 9 74 0
+	st=$("$ENGINE_BIN" status 2>/dev/null)
+	msg "$(upd_kv "$st" job_message)." "$( [ "$(upd_kv "$st" job_status)" = done ] && echo "Engine updated" || echo "Engine not updated")"
+}
+
+engines_menu() {
+	local st e c n ver latest prev src checked err txt
+	[ -x "$ENGINE_BIN" ] || { msg "moraine-engine is not installed." "Engines"; return 0; }
+	while :; do
+		st=$("$ENGINE_BIN" status 2>/dev/null)
+		[ "$(upd_kv "$st" supported)" = yes ] || { msg "This disk has no data partition to install engines on (the layout of
+Moraine 0.8 and older). Reflash it once with 0.9 or newer." "Engines"; return 0; }
+		case $(upd_kv "$st" job_status) in starting|downloading|checking|testing|trying) engine_watch; continue ;; esac
+		checked=$(upd_kv "$st" checked); err=$(upd_kv "$st" error)
+		set -- check "Look for newer engines"
+		for e in llama bc250 q36 p36; do
+			ver=$(upd_kv "$st" "${e}_version"); [ -n "$ver" ] || continue
+			set -- "$@" $e "$(printf '%-16s %-17s %-9s %s' "$(engine_label $e)" "$ver" "$( [ "$(upd_kv "$st" "${e}_source")" = pack ] && echo updated || echo built-in)" \
+				"$( [ "$(upd_kv "$st" "${e}_available")" = yes ] && echo "-> $(upd_kv "$st" "${e}_latest")")")"
+		done
+		c=$(d --title "Engines" --cancel-label "Back" --menu \
+"GitHub builds the engines' latest versions every night, with Moraine's
+recipes. Each was checked to start and to know Moraine's options, but
+not on a BC-250. The built-in engines stay: there is always a way back.
+
+$( [ -n "$checked" ] && echo "Checked $(date -d "@$checked" '+%Y-%m-%d %H:%M' 2>/dev/null)${err:+: $err}" || echo "Not checked yet.")" $(menu_dims 5 $(( $# / 2 )) 78) "$@") || return 0
+		if [ "$c" = check ]; then
+			d --infobox "Asking GitHub ..." 3 24
+			"$ENGINE_BIN" check >/dev/null 2>&1 || true
+			continue
+		fi
+		e=$c n=$(engine_label "$e") ver=$(upd_kv "$st" "${e}_version") latest=$(upd_kv "$st" "${e}_latest")
+		prev=$(upd_kv "$st" "${e}_previous") src=$(upd_kv "$st" "${e}_source")
+		set --
+		[ "$(upd_kv "$st" "${e}_available")" = yes ] && set -- "$@" update "Install $latest ($(( $(upd_kv "$st" "${e}_size") / 1048576 + 1 )) MiB)"
+		[ -n "$prev" ] && set -- "$@" previous "Go back to $prev"
+		[ "$src" = pack ] && set -- "$@" back "Go back to the built-in $(upd_kv "$st" "${e}_builtin")"
+		[ $# -eq 0 ] && { msg "$n $ver is the newest version$( [ -n "$checked" ] || echo " known here; look for newer engines first")." "$n"; continue; }
+		c=$(d --title "$n $ver" --cancel-label "Back" --menu \
+"If a model runs on $n, it is loaded again with the other
+version. If a new version fails to load it or to answer, the one from
+before comes back by itself." $(menu_dims 3 $(( $# / 2 )) 74) "$@") || continue
+		case $c in
+		update) if "$ENGINE_BIN" update "$e" > "$TMP/eng" 2>&1; then engine_watch; else msg "$(cat "$TMP/eng")" "$n"; fi ;;
+		back) txt=$("$ENGINE_BIN" back "$e" 2>&1); msg "$txt." "$n" ;;
+		previous) txt=$("$ENGINE_BIN" back "$e" previous 2>&1); msg "$txt." "$n" ;;
+		esac
+	done
+}
+
 # ================================================= drives, model search ==
 drives_menu() {
 	local c uuid line mode mp err auto
@@ -3562,8 +3627,9 @@ Studio, Hugging Face and Ollama folders." "Find models"; return 0; }
 
 # llama-bench of the profile's llama.cpp, with its settings
 llama_bench() {
-	local bin=/usr/bin/llama-bench
-	[ "$M_ENGINE" = bc250 ] && bin=/usr/lib/llama.cpp-bc250/llama-bench
+	local bin
+	bin=$("$ENGINE_ROOT" "$M_ENGINE" 2>/dev/null)
+	if [ "$M_ENGINE" = bc250 ]; then bin=$bin/usr/lib/llama.cpp-bc250/llama-bench; else bin=$bin/usr/bin/llama-bench; fi
 	"$bin" -m "$M_PATH" -ngl 999 -fa "$M_FA" -ctk "${M_KV%/*}" -ctv "${M_KV#*/}" \
 		-ub "$M_UB" -p 512 -n 128 -r 2
 }
@@ -3918,12 +3984,152 @@ voltage at once." $(menu_dims 2 6 0) \
 	done
 }
 
+NET=/usr/sbin/moraine-net
+# after a change: wait until the new settings are in place, then ask. Whoever
+# is connected over SSH may never see this; the question comes again when they
+# start moraine-setup at the new address.
+net_settle() {
+	local n=0 st
+	while [ $n -lt 45 ]; do
+		st=$(cat /run/moraine/net.state 2>/dev/null)
+		[ "$st" = busy ] || break
+		d --title "Network" --infobox "Switching over ($n s)...
+
+If you are connected over the network and nothing moves here anymore:
+log in again at the new address and start moraine-setup within three
+minutes. Otherwise the old settings come back by themselves." 9 74
+		sleep 1; n=$((n + 1))
+	done
+	net_confirm
+}
+net_confirm() {
+	$NET pending || return 0
+	local st n w="The new network settings are in place:"
+	st=$(cat /run/moraine/net.state 2>/dev/null)
+	[ "$st" = failed ] && w="The new network settings did NOT work (no answer from the router, or
+no cable?):"
+	if yesno "$w
+
+$($NET show | grep -v '^Not confirmed')
+
+Keep them? \"No\" brings back the ones from before; so does not answering
+for three minutes." "Network"; then
+		$NET keep > "$TMP/net" 2>&1 || msg "Too late, the settings from before are back.
+
+$($NET show)" "Network"
+	else
+		$NET undo > "$TMP/net" 2>&1 || { msg "$(cat "$TMP/net")" "Network"; return 0; }
+		n=0
+		while [ $n -lt 30 ] && [ "$(cat /run/moraine/net.state 2>/dev/null)" = busy ]; do
+			d --title "Network" --infobox "Going back to the settings from before..." 3 60
+			sleep 1; n=$((n + 1))
+		done
+		msg "$($NET show)" "Network"
+	fi
+}
+net_apply() {   # moraine-net arguments
+	if $NET "$@" > "$TMP/net" 2>&1; then net_settle; return 0; fi
+	msg "Nothing was changed:
+
+$(sed 's/^moraine-net: //' "$TMP/net")" "Network"
+	return 1
+}
+net_static() {
+	local i a g n f
+	i=$(ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1); i=${i:-eth0}
+	a=$(ip -4 -o addr show dev "$i" scope global 2>/dev/null | awk '{ print $4; exit }')
+	g=$(ip -4 route show default 2>/dev/null | awk '{ print $3; exit }')
+	n=$(awk '$1 == "nameserver" && $2 !~ /:/ { printf "%s%s", s, $2; s = "," }' /etc/resolv.conf 2>/dev/null)
+	while :; do
+		f=$(d --title "Fixed address" --form \
+"These are the current settings. Pick an address your router does not
+give to other devices. /24 is the same as 255.255.255.0; the gateway is
+the router. Several DNS servers: separate them with commas." 13 76 3 \
+			"Address/prefix:" 1 1 "$a" 1 18 40 60 \
+			"Gateway:"        2 1 "$g" 2 18 40 60 \
+			"DNS server:"     3 1 "${n:-$g}" 3 18 40 60) || return 0
+		a=$(printf '%s\n' "$f" | sed -n 1p | tr -d ' '); g=$(printf '%s\n' "$f" | sed -n 2p | tr -d ' ')
+		n=$(printf '%s\n' "$f" | sed -n 3p | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')
+		[ -n "$n" ] || { msg "Without a DNS server the board finds neither updates nor models." "Network"; continue; }
+		net_apply static "$a" "${g:--}" "$n" "$i" && return 0
+	done
+}
+# Alpine's own dialog, for what the form above cannot do. It works on a copy.
+net_alpine() {
+	local r="$TMP/netroot" n
+	rm -rf "${TMP:?}/netroot"; mkdir -p "$r/etc/network" "$r/etc/conf.d" "$r/usr/libexec"
+	ln -s /sys "$r/sys"; ln -s /usr/libexec/ifupdown-ng "$r/usr/libexec/ifupdown-ng"
+	cp /etc/network/interfaces "$r/etc/network/interfaces"
+	clear
+	echo "Alpine's setup-interfaces. Nothing is switched over before it is finished; Ctrl+C stops it."
+	echo "As the netmask type 24, not 255.255.255.0."
+	echo
+	( trap - INT; setup-interfaces -p "$r" ) || { msg "Stopped, nothing was changed." "Network"; return 0; }
+	if cmp -s "$r/etc/network/interfaces" /etc/network/interfaces; then
+		msg "The settings are the same as before." "Network"; return 0
+	fi
+	yesno "These are the new settings (/etc/network/interfaces):
+
+$(cat "$r/etc/network/interfaces")
+
+Switch over?" "Network" || return 0
+	set --
+	if ! grep -q 'inet dhcp' "$r/etc/network/interfaces"; then
+		n=$(awk '$1 == "nameserver" { printf "%s ", $2 }' /etc/resolv.conf 2>/dev/null)
+		n=$(d --title "Network" --inputbox "Without DHCP the board needs to be told its DNS server (often the router):" 0 0 "$n") || return 0
+		# shellcheck disable=SC2086
+		set -- $(echo "$n" | tr ',' ' ')
+	fi
+	net_apply apply "$r/etc/network/interfaces" "$@"
+}
+network_menu() {
+	local c
+	net_confirm
+	while :; do
+		c=$(d --title "Network" --cancel-label "Back" --menu "$($NET show)
+
+After a change you are asked whether to keep it. Without an answer within
+three minutes the old settings come back, so you cannot lock yourself out." $(menu_dims 8 4 0) \
+			dhcp   "Get the address from the router (DHCP)" \
+			static "Set a fixed address" \
+			alpine "Everything else: setup-interfaces (other ports, VLANs, bridges)" \
+			name   "Name of the board: $(hostname)") || return 0
+		case $c in
+		dhcp)   yesno "Get the address from the router? It may be a different one than now." "Network" && net_apply dhcp ;;
+		static) net_static ;;
+		alpine) net_alpine ;;
+		name)   net_name ;;
+		esac
+	done
+}
+net_name() {
+	local o n
+	o=$(hostname)
+	n=$(d --title "Name" --inputbox "Name of the board on the network (letters, digits and -):" 0 0 "$o") || return 0
+	[ "$n" != "$o" ] || return 0
+	case $n in
+	''|-*|*-|*[!A-Za-z0-9-]*) msg "That is not a name a computer can have." "Name"; return 0 ;;
+	esac
+	[ ${#n} -le 63 ] || { msg "That name is too long (63 characters at most)." "Name"; return 0; }
+	printf '%s\n' "$n" > /etc/hostname
+	hostname "$n"
+	if [ -f /etc/hosts ]; then
+		awk -v o="$o" -v n="$n" '/^[^#]/ { for (i = 2; i <= NF; i++) if ($i == o) $i = n } { print }' /etc/hosts > "$TMP/hosts" &&
+			[ -s "$TMP/hosts" ] && cat "$TMP/hosts" > /etc/hosts
+	fi
+	/usr/libexec/moraine/moraine-mkissue
+	msg "The board is called $n now. Routers often show the old name until the
+next restart." "Name"
+}
+
 system_menu() {
 	local c
 	while :; do
 		c=$(d --title "System" --cancel-label "Back" --menu \
-"Moraine $(sed -n 's/^VERSION_ID=//p' /etc/os-release), up $(awk '{ d = int($1 / 86400); h = int($1 % 86400 / 3600); m = int($1 % 3600 / 60); printf "%s%dh %dm", (d ? d "d " : ""), h, m }' /proc/uptime)" $(menu_dims 1 7 0) \
+"Moraine $(sed -n 's/^VERSION_ID=//p' /etc/os-release), up $(awk '{ d = int($1 / 86400); h = int($1 % 86400 / 3600); m = int($1 % 3600 / 60); printf "%s%dh %dm", (d ? d "d " : ""), h, m }' /proc/uptime)" $(menu_dims 1 9 0) \
 			update "System update" \
+			engines "Engines: newer llama.cpp, QuarkStar, PreonStar" \
+			net    "Network: address, DNS, name" \
 			passwd "Change the password" \
 			status "Status report" \
 			bench  "Benchmark the active profile" \
@@ -3932,6 +4138,8 @@ system_menu() {
 			off    "Shut down") || return 0
 		case $c in
 		update) update_menu ;;
+		engines) engines_menu ;;
+		net)    network_menu ;;
 		passwd) change_password ;;
 		status) status ;;
 		bench)  benchmark ;;
@@ -3945,6 +4153,7 @@ pleading. Only the power button works." "Shut down" && { clear; poweroff; exit 0
 
 main_menu() {
 	local choice pend
+	net_confirm
 	profile_migrate
 	if [ -e /etc/moraine/default-password ]; then
 		yesno "The password is still the default (\"moraine\").
@@ -3965,7 +4174,7 @@ Change it now?" "Default password" && change_password
 			models   "Models: download, find on your drives, delete" \
 			drives   "Drives: other disks, read-only or writable" \
 			hardware "GPU and memory: compute units, clocks, memory pool" \
-			system   "System: update, password, benchmark, reboot") || {
+			system   "System: updates, engines, network, password, reboot") || {
 				if [ -n "$pend" ] && yesno "Apply pending changes before exit?
 (Saved settings are applied at next boot either way.)"; then apply_changes; fi
 				return 0; }

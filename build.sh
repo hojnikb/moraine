@@ -29,7 +29,7 @@ TARGET_PKGS="
 	e2fsprogs dropbear dropbear-openrc ca-certificates-bundle efibootmgr jq
 	moraine-base cyan-skillfish-governor-smu mesa-radv-minimal
 	llama-cpp-vulkan llama-cpp-bc250 quarkstar preonstar llama-swap bc250-amdgpu-40cu moraine-gputest moraine-setup moraine-admin
-	amdgpu_top@testing nano
+	amdgpu_top@testing nano busybox-suid alpine-conf
 	$EXTRA_PACKAGES
 "
 
@@ -367,6 +367,14 @@ stage_rootfs() {
 
 	log "Configure"
 	cp -a "$HERE/overlay/." "$T/"
+	# from alpine-conf we want setup-interfaces, setup-dns and the like, not
+	# the ones that install Alpine over a disk or replace Moraine's own setup
+	local n
+	for n in alpine apkcache apkrepos bootable desktop devd disk fstab lbu sshd user wayland-base xen-dom0 xorg-base; do
+		rm -f "$T/usr/sbin/setup-$n"
+	done
+	# su and passwd need the setuid helper; without it only root could use them
+	[ -u "$T/bin/bbsuid" ] && [ "$(readlink "$T/bin/su")" = /bin/bbsuid ] || die "su is not setuid in the image"
 	write_generated_config
 	enable_services
 

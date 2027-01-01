@@ -13,7 +13,7 @@ description="Set up the account to log in with"
 depend() {
 	need localmount
 	after moraine-data moraine-growroot
-	before moraine-espimport dropbear moraine-admin
+	before moraine-espimport networking dropbear moraine-admin
 }
 
 start() {
@@ -48,5 +48,7 @@ start() {
 	# the download worker reads the Hugging Face token
 	f=/etc/moraine/hf-token
 	[ -f $f ] && { chgrp moraine-dl $f; chmod 640 $f; }
+	# network settings that were being tried out when the board went down
+	/usr/sbin/moraine-net boot
 	return 0
 }

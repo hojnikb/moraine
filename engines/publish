@@ -1,7 +1,7 @@
 #!/bin/sh
 # engines/publish FOLDER: put the packs in FOLDER (*.tar.xz with their *.idx)
 # on the pre-release "engines" and update its index. Run by the workflow;
-# needs gh, and GH_REPO, GH_TOKEN and COMMIT in the environment. With
+# needs gh, and GH_REPO and GH_TOKEN in the environment. With
 # ENGINE_SIGNING_KEY (a PEM private key) the index is signed.
 #
 # The index goes last: until then boards see the old one, whose packs are
@@ -30,7 +30,9 @@ for i in "$new"/*.idx; do
 done
 
 if ! gh release view engines >/dev/null 2>&1; then
-	gh release create engines --prerelease --latest=false --target "$COMMIT" --title "Engine packs" \
+	# no --target: its tag goes on the default branch. A commit that is no
+	# longer the tip of a branch and touches a workflow would be refused (403)
+	gh release create engines --prerelease --latest=false --title "Engine packs" \
 		--notes "Newer builds of the inference engines, made automatically from their latest versions. You don't need to download anything here: boards with Moraine 1.1 or newer offer them under System, Engines. They were checked to start and to know Moraine's options, but not on a BC-250."
 fi
 : > "$W/old.idx"

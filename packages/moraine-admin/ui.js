@@ -95,6 +95,20 @@ async function updating() {
 }
 if ($('updjob')) updating();
 
+// The same for a newer engine
+async function engine() {
+	const box = $('engjob');
+	let u;
+	try { u = await api('engine'); } catch (x) { setTimeout(engine, 3000); return; }
+	if (['starting', 'downloading', 'checking', 'testing', 'trying'].includes(u.status)) {
+		if (u.status === 'downloading') $('engbar').value = u.progress; else $('engbar').removeAttribute('value');
+		$('engtxt').textContent = u.message.charAt(0).toUpperCase() + u.message.slice(1) + (u.status === 'downloading' ? ' (' + u.progress + '%)' : ' ...');
+		box.hidden = false; box.dataset.ran = 1;
+		setTimeout(engine, 1500);
+	} else if (box.dataset.ran) location.replace(location.pathname + '?page=system#engines');
+}
+if ($('engjob')) engine();
+
 // Waiting for a reboot: the boot id changes when the box is back
 async function back(id) {
 	try {

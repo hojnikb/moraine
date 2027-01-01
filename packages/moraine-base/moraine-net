@@ -1,0 +1,228 @@
+#!/bin/sh
+# moraine-net: network settings, with a way back.
+#
+# The settings are Alpine's own: /etc/network/interfaces and, with a fixed
+# address, /etc/resolv.conf. Edit them by hand or with setup-interfaces and
+# setup-dns if you like; system updates carry them over. This tool is for
+# changing them on a board without a screen: after a change it waits three
+# minutes for "keep", and without one the settings from before come back. So
+# does a reboot in between.
+#
+# usage: moraine-net show
+#        moraine-net dhcp [IFACE]                      address from the router
+#        moraine-net static ADDRESS/PREFIX GATEWAY|- DNS[,DNS] [IFACE]
+#        moraine-net apply FILE [DNS...]               any interfaces file
+#        moraine-net keep                              the new settings are fine
+#        moraine-net undo                              back to those from before
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-net "$@"      # see /etc/doas.d/moraine.conf
+set -u
+umask 022
+
+CONF=/etc/network/interfaces
+DNS=/etc/resolv.conf
+OLD=/etc/moraine/net-before         # there while a change is not confirmed yet
+RUN=/run/moraine
+STATE=$RUN/net.state                # busy, up, failed or back
+WAIT=180
+LOG=/var/log/moraine-net.log
+
+die() { echo "moraine-net: $*" >&2; exit 1; }
+log() { printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+state() { mkdir -p "$RUN"; echo "$1" > "$STATE.new" && mv -f "$STATE.new" "$STATE"; }
+
+# the system partition only: a download may be filling the other one
+flush() { sync -f "$CONF" 2>/dev/null || sync; }
+
+autos() { awk '$1 == "auto" { for (i = 2; i <= NF; i++) if ($i != "lo") print $i }' "$1"; }
+ports() {   # network ports: real devices only
+	local d
+	for d in /sys/class/net/*; do [ -e "$d/device" ] && echo "${d##*/}"; done
+}
+main_port() {
+	local i
+	i=$(ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
+	[ -n "$i" ] || i=$(autos "$CONF" 2>/dev/null | head -n1)
+	[ -n "$i" ] || i=$(ports | head -n1)
+	echo "${i:-eth0}"
+}
+check_port() {
+	case $1 in ''|*[!A-Za-z0-9._-]*) die "not a network port: $1" ;; esac
+	[ -e "/sys/class/net/$1" ] || die "there is no network port $1 (there is: $(ports | tr '\n' ' '))"
+}
+is_ip() { echo "$1" | awk -F. 'NF != 4 { exit 1 } { for (i = 1; i <= 4; i++) if ($i !~ /^[0-9]+$/ || length($i) > 3 || $i > 255) exit 1 }'; }
+# is the address one a host can have, and the gateway in the same network?
+check_net() {   # address prefix gateway|-
+	awk -v a="$1" -v p="$2" -v g="$3" '
+	function num(s,  x) { split(s, x, "."); return ((x[1] * 256 + x[2]) * 256 + x[3]) * 256 + x[4] }
+	BEGIN {
+		size = 2 ^ (32 - p); n = num(a); base = n - n % size; first = int(n / 16777216)
+		if (first == 0 || first == 127 || first >= 224) { print a " is not an address for a computer"; exit 1 }
+		if (n == base || n == base + size - 1) { print a " is the first or last address of its network, which no computer can have"; exit 1 }
+		if (g == "-") exit 0
+		m = num(g)
+		if (m == n) { print "the board and the gateway cannot have the same address"; exit 1 }
+		if (m <= base || m >= base + size - 1) { print "the gateway " g " is not in the same network as " a "/" p; exit 1 }
+	}'
+}
+# prints nothing when everything is as it should be
+dry_run() {   # file
+	local i
+	[ -n "$(autos "$1")" ] || { echo "no network port would be started (no \"auto\" line besides lo)"; return 1; }
+	# "192.168.1.50/255.255.255.0", which setup-interfaces lets through, would
+	# quietly become a network of 16 million
+	for i in $(awk '$1 == "address" && $2 !~ /:/ { print $2 }' "$1"); do
+		is_ip "${i%%/*}" || { echo "not an address: $i"; return 1; }
+		case $i in
+		*/[0-9]|*/[12][0-9]|*/3[0-2]) ;;
+		*/*) echo "the netmask in $i is wrong: it has to be a number like 24 (the same as 255.255.255.0)"; return 1 ;;
+		esac
+	done
+	for i in $(autos "$1"); do
+		ifup -n -i "$1" "$i" >/dev/null 2>"$RUN/net.err" || {
+			echo "$i: $(tail -n1 "$RUN/net.err")"; return 1; }
+	done
+}
+
+show() {
+	local i a how
+	for i in $(ports; autos "$CONF" 2>/dev/null); do echo "$i"; done | awk '!s[$0]++' | while read -r i; do
+		a=$(ip -4 -o addr show dev "$i" scope global 2>/dev/null | awk '{ printf "%s%s", (NR > 1 ? ", " : ""), $4 }')
+		how=$(awk -v i="$i" '$1 == "iface" && $2 == i && $3 != "inet6" { print $NF; exit }' "$CONF" 2>/dev/null)
+		case $how in dhcp) how="from the router (DHCP)" ;; static) how="fixed" ;; '') how="not set up" ;; esac
+		[ "$(cat "/sys/class/net/$i/carrier" 2>/dev/null)" = 1 ] || how="$how; no cable or no link"
+		echo "$i: ${a:-no address}, $how"
+	done
+	echo "Gateway: $(ip -4 route show default 2>/dev/null | awk '{ print $3; exit }' | grep . || echo none)"
+	echo "DNS: $(awk '$1 == "nameserver" { printf "%s ", $2 }' "$DNS" 2>/dev/null | grep . || echo none)"
+	[ -d "$OLD" ] && echo "Not confirmed yet: \"moraine-net keep\" keeps these settings, otherwise the ones from before come back."
+	return 0
+}
+
+down() { local i; for i in $(autos "$CONF"); do ifdown -f -i "$CONF" "$i"; ip addr flush dev "$i"; done >> "$LOG" 2>&1; }
+up() {
+	local i r=0
+	for i in $(autos "$CONF"); do ifup -i "$CONF" "$i" >> "$LOG" 2>&1 || r=1; done
+	/usr/libexec/moraine/moraine-mkissue
+	return $r
+}
+restore_files() {   # directory
+	cp -p "$1/interfaces" "$CONF.new" && mv -f "$CONF.new" "$CONF"
+	if [ -e "$1/resolv.conf" ]; then cp -p "$1/resolv.conf" "$DNS.new" && mv -f "$DNS.new" "$DNS"; fi
+}
+go_back() {
+	# whoever moves the folder away decides: "keep" or this
+	mv "$OLD" "$OLD.back" 2>/dev/null || return 1
+	log "back to the settings from before"
+	down
+	restore_files "$OLD.back"
+	flush
+	rm -rf "${OLD:?}.back"
+	up
+	state back
+}
+
+# in the background, as the connection this was started over may be gone in a moment
+job() {   # new-interfaces new-resolv.conf|-
+	local n=0
+	trap '' HUP
+	sleep 1      # let the answer get out
+	down
+	cat "$1" > "$CONF.new" && mv -f "$CONF.new" "$CONF"
+	[ "$2" = - ] || { cat "$2" > "$DNS.new" && mv -f "$DNS.new" "$DNS"; }
+	rm -f "$1"; [ "$2" = - ] || rm -f "$2"
+	flush
+	# (udhcpc goes on asking in the background when no router answers)
+	if up && [ -n "$(ip -4 -o addr show scope global)" ]; then state up; log "new settings: $(show | tr '\n' ';')"
+	else log "the new settings do not work"; state failed; fi
+	while [ $n -lt $WAIT ]; do
+		[ -d "$OLD" ] || return 0
+		sleep 1; n=$((n + 1))
+	done
+	go_back
+}
+
+apply() {   # file [dns...]
+	local f=$1 e r=- i
+	shift
+	[ -s "$f" ] || die "no such file: $f"
+	[ ! -d "$OLD" ] || die "the last change is not confirmed yet: \"moraine-net keep\" or \"moraine-net undo\" first"
+	mkdir -p "$RUN"
+	e=$(dry_run "$f") || die "$e"
+	for i in "$@"; do is_ip "$i" || die "not an address of a DNS server: $i"; done
+	[ -e "$CONF" ] || printf 'auto lo\niface lo inet loopback\n' > "$CONF"
+	rm -rf "${OLD:?}.new"; mkdir -p "$OLD.new"
+	cp -p "$CONF" "$OLD.new/interfaces" || die "cannot save the current settings"
+	[ ! -e "$DNS" ] || cp -pL "$DNS" "$OLD.new/resolv.conf" || die "cannot save the current settings"
+	cat "$f" > "$RUN/net.interfaces"
+	if [ $# -gt 0 ]; then
+		r=$RUN/net.resolv
+		{ grep -E '^(search|domain|options) ' "$DNS" 2>/dev/null; printf 'nameserver %s\n' "$@"; } > "$r"
+	fi
+	mv "$OLD.new" "$OLD"
+	flush       # on the disk before anything changes, or pulling the plug could keep the change
+	state busy
+	# ignore the hang-up before setsid is there: the session may end right now
+	( trap '' HUP; exec setsid "$0" job "$RUN/net.interfaces" "$r" </dev/null >/dev/null 2>&1 ) &
+	echo "Switching over. Log in at the new address and run \"moraine-net keep\" (or moraine-setup)"
+	echo "within three minutes, otherwise the settings from before come back."
+}
+
+one_port() {   # iface "dhcp" | iface address prefix gateway
+	printf 'auto lo\niface lo inet loopback\n\nauto %s\n' "$1"
+	if [ "$2" = dhcp ]; then printf 'iface %s inet dhcp\n' "$1"
+	else
+		printf 'iface %s inet static\n\taddress %s/%s\n' "$1" "$2" "$3"
+		[ "$4" = - ] || printf '\tgateway %s\n' "$4"
+	fi
+}
+
+case ${1:-show} in
+show)	show ;;
+dhcp)
+	i=${2:-$(main_port)}; check_port "$i"
+	mkdir -p "$RUN"; one_port "$i" dhcp > "$RUN/net.wanted"
+	apply "$RUN/net.wanted" ;;
+static)
+	[ $# -ge 4 ] || die "usage: moraine-net static ADDRESS/PREFIX GATEWAY|- DNS[,DNS] [IFACE]"
+	a=${2%/*}; p=${2#*/}; g=$3; i=${5:-$(main_port)}
+	check_port "$i"
+	is_ip "$a" || die "not an address: $a"
+	case $p in [1-9]|[12][0-9]|30) ;; *) die "the prefix is missing or wrong: write $a/24 (24 is the same as 255.255.255.0)" ;; esac
+	[ "$g" = - ] || is_ip "$g" || die "not an address: $g"
+	e=$(check_net "$a" "$p" "$g") || die "$e"
+	# somebody else with that address? (no answer is the good case)
+	if ! ip -4 -o addr show 2>/dev/null | grep -qF " $a/" && [ "$(cat "/sys/class/net/$i/carrier" 2>/dev/null)" = 1 ]; then
+		arping -q -D -c 2 -w 3 -I "$i" "$a" >/dev/null 2>&1 || die "another device on the network already uses $a"
+	fi
+	mkdir -p "$RUN"; one_port "$i" "$a" "$p" "$g" > "$RUN/net.wanted"
+	# shellcheck disable=SC2046
+	apply "$RUN/net.wanted" $(echo "$4" | tr ',' ' ') ;;
+apply)	[ $# -ge 2 ] || die "which file?"; shift; apply "$@" ;;
+keep)
+	mv "$OLD" "$OLD.kept" 2>/dev/null || die "there is nothing to confirm"
+	rm -rf "${OLD:?}.kept"
+	log "confirmed"
+	flush
+	/usr/libexec/moraine/moraine-mkissue
+	echo "Settings kept." ;;
+undo)
+	[ -d "$OLD" ] || die "there is nothing to undo"
+	[ "$(cat "$STATE" 2>/dev/null)" != busy ] || die "still switching over, try again in a few seconds"
+	state busy
+	( trap '' HUP; sleep 1; exec setsid "$0" goback </dev/null >/dev/null 2>&1 ) &
+	echo "Going back to the settings from before." ;;
+pending) [ -d "$OLD" ] ;;               # for moraine-setup and the login prompt
+job)	job "$2" "$3" ;;
+goback)	go_back ;;
+boot)	# before the network starts: a change nobody confirmed does not survive a reboot
+	for i in "$OLD.back" "$OLD"; do
+		[ -s "$i/interfaces" ] || continue
+		restore_files "$i"; log "not confirmed before the reboot: back to the settings from before"
+	done
+	[ ! -d "$OLD" ] && [ ! -d "$OLD.back" ] || flush
+	rm -rf "${OLD:?}" "${OLD:?}.back" "${OLD:?}.new" "${OLD:?}.kept"
+	if ! grep -q '^nameserver ' "$DNS" 2>/dev/null && ! grep -q 'inet dhcp' "$CONF" 2>/dev/null; then
+		/usr/sbin/moraine-update adopt-dns
+	fi ;;
+*)	sed -n '/^# usage/,/^\[/{/^#/s/^# \{0,1\}//p}' "$0"; exit 1 ;;
+esac

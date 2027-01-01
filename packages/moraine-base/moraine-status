@@ -90,6 +90,9 @@ case ${LLAMA_ENGINE:-llama} in
 	bc250) eng="llama.cpp-bc250 (llama-server, NVMe mode)" ;;
 	*) eng="llama.cpp (llama-server)" ;;
 esac
+# a newer version than the built-in one (moraine-engine)?
+r=$(/usr/libexec/moraine/engine-root "${LLAMA_ENGINE:-llama}" 2>/dev/null)
+[ -n "$r" ] && eng="$eng, updated to ${r##*/}"
 if [ "$LLAMA_MODE" = swap ]; then
 	echo "  mode: swap (llama-swap serves every profile; the request's model picks one)"
 	echo "  preloaded: ${LLAMA_ACTIVE:-none} - $eng"

@@ -1,0 +1,15 @@
+#!/bin/sh
+# engine-root ENGINE: prints the folder of the engine pack in use (see
+# moraine-engine), or nothing for the engine this system came with. A pack
+# only counts if it was built for this Alpine release and is newer than the
+# built-in engine: after a system update that brings a newer one, that one
+# runs, whatever lies on the data partition.
+r=/data/engines/$1/current
+[ -f "$r/engine.info" ] || exit 0
+v() { sed -n "s/^$2=\([A-Za-z0-9._-]*\)$/\1/p" "$1" 2>/dev/null | head -n1; }
+[ "$(v "$r/engine.info" ENGINE)" = "$1" ] || exit 0
+[ "$(v "$r/engine.info" ALPINE)" = "$(cut -d. -f1,2 /etc/alpine-release)" ] || exit 0
+new=$(v "$r/engine.info" EPOCH) old=$(v "/usr/share/moraine/engines/$1.info" EPOCH)
+case ${new:-x}${old:=0} in *[!0-9]*) exit 0 ;; esac
+[ "$new" -gt "$old" ] || exit 0
+readlink -f "$r"

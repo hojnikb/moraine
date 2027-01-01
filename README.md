@@ -19,7 +19,7 @@ minimal Linux appliance built on [Alpine Linux](https://alpinelinux.org) with
 exactly one personality trait: **every megabyte the operating system doesn't
 use is a megabyte the model gets.** It will bring this up at parties.
 
-> **Status:** version 1.0, and still experimental. It boots, it loads
+> **Status:** version 1.1, and still experimental. It boots, it loads
 > models, it answers questions. Occasionally it answers them *correctly*.
 > Rough edges are included free of charge.
 > [Issues](https://github.com/hojnikb/moraine/issues) and pull requests are
@@ -35,7 +35,7 @@ use is a megabyte the model gets.** It will bring this up at parties.
 | [Finding your way around](#finding-your-way-around) | [Updates](#updates) | [Building from source](#building-from-source) |
 | [Which model, which engine?](#which-model-which-engine) | [When something misbehaves](#when-something-misbehaves) | [Acknowledgements](#acknowledgements) |
 | [Where the memory goes](#where-the-memory-goes) | [Accounts and security](#accounts-and-security) | [License](#license) and [disclaimer](#disclaimer-an-ai-built-this) |
-| | [Good to know](#good-to-know) | |
+| [Network](#network) | [Good to know](#good-to-know) | |
 
 ---
 
@@ -46,7 +46,7 @@ use is a megabyte the model gets.** It will bring this up at parties.
 | Board | AMD BC-250 (ASRock mining board, "Cyan Skillfish" / gfx1013 APU) |
 | Firmware | UEFI boot. A small BIOS VRAM split (e.g. 512 MB) leaves the most memory for models |
 | Storage | USB stick (use a USB 3.0 port, unless waiting is your hobby) or the M.2 slot |
-| Network | Onboard gigabit Ethernet (RTL8168H), DHCP |
+| Network | Onboard gigabit Ethernet (RTL8168H). DHCP, or a [fixed address](#network) |
 | Display | Optional. Plug into DisplayPort to watch it boot, or trust it |
 | Power and cooling | A proper PSU and a fan that means business |
 
@@ -136,11 +136,14 @@ plays along.
 | `moraine-llama-cancel` | Stops a model that is loading or running |
 | `moraine-drives list` | Other disks: what is mounted, and whether it's writable |
 | `moraine-update check` | Looks for a new release ([more](#updates)) |
+| `moraine-engine status` | Which engine versions run, and which are newer ([more](#newer-engines-between-releases)) |
+| `moraine-net show` | Address, gateway and DNS, and how to change them ([more](#network)) |
 | `moraine-gputest`, `moraine-gpu-report` | GPU trouble? [Start here](#gpu-errors-crashes-wrong-output) |
 
 `moraine` is a normal user. Whatever needs root asks for your password (once
 in a while, not every time): `moraine-setup` does so by itself, for anything
-else there is `doas`, which is `sudo` after a diet. More in
+else there is `doas`, which is `sudo` after a diet. `su` works too, if you
+like it old-fashioned. More in
 [Accounts and security](#accounts-and-security).
 
 | Files | Where |
@@ -424,6 +427,68 @@ moraine-update log
 more, and copy `/etc/moraine` and your models off first. From 0.9 on, updates
 do it.
 
+### Newer engines, between releases
+
+llama.cpp publishes a new version every few hours, QuarkStar and PreonStar
+every other day, and Moraine when somebody has had enough coffee. So the
+engines can be updated on their own: ***System* → *Engines*** on the admin page
+or in `moraine-setup`.
+
+- **GitHub builds them every night**, from the projects' latest versions, with
+  the recipes in this repository, and publishes what starts and still knows
+  every option Moraine uses. A pack is 2 to 15 MB.
+- **Nothing installs itself.** You look for newer ones, you pick, you press the
+  button.
+- **The board has the last word.** If a model runs on that engine, it is loaded
+  again and has to answer a question. If it doesn't, the version from before is
+  put back, and Moraine tells you what went wrong.
+- **There is always a way back**: to the version before, or to the engine that
+  came with Moraine, which stays installed. When a Moraine update brings a
+  newer one, that one takes over by itself.
+
+What nobody checks for you: nobody has run last night's build on a BC-250. It may
+be faster, or slower, or have opinions. If answers look odd after an update,
+go back first and ask questions later.
+
+```sh
+moraine-engine check
+moraine-engine update q36     # llama, bc250, q36 or p36
+moraine-engine status
+moraine-engine back q36       # the built-in one again ("back q36 previous": the one before)
+```
+
+How the packs are made, and signed: [engines/README.md](engines/README.md).
+
+## Network
+
+The board asks your router for an address (DHCP). If you would rather decide
+yourself: `moraine-setup`, *System*, *Network*.
+
+- **A fixed address**: address, gateway and DNS in one form. Moraine checks
+  that they fit together and that nobody else on the network has the address.
+- **Anything beyond that** (VLANs, bridges, a second network card) is asked for
+  by Alpine's own `setup-interfaces`, in the same menu.
+- **You can't lock yourself out.** After a change, log in at the new address
+  and say that you want to keep it. If you don't within three minutes, or the
+  board reboots first, the old settings come back. A typo costs you three
+  minutes, not a trip to the cellar with a monitor under your arm.
+- **The board's name** is changed there as well.
+
+The same on the command line:
+
+```sh
+moraine-net show
+moraine-net static 192.168.1.50/24 192.168.1.1 192.168.1.1   # address, gateway, DNS
+moraine-net dhcp
+moraine-net keep              # after logging in at the new address
+moraine-net undo
+```
+
+The settings are ordinary Alpine ones, in `/etc/network/interfaces` and
+`/etc/resolv.conf`. If you edit them by hand or run `doas setup-interfaces`
+yourself, that works too, but without the safety net. Updates carry them over.
+Wi-Fi is not included: neither the board nor the image has any.
+
 ## Accounts and security
 
 | | |
@@ -441,7 +506,9 @@ and admin page that change the system, once you have signed in.
 **One password for everything.** Change it in `moraine-setup` (*System*), on
 the admin page (*System*), or by putting a file named `password` in the boot
 partition's `moraine/` folder. More people? `doas adduser NAME`, and
-`doas addgroup NAME wheel` if they may administer the box.
+`doas addgroup NAME wheel` if they may administer the box. (Plain `passwd`
+changes the password of the user who runs it and nobody else's, so `moraine`
+and `root` would go separate ways.)
 
 **Keep it on a network you trust.** The API and the admin page speak plain
 HTTP, so somebody who can listen in on your network can read along. Don't
@@ -531,16 +598,15 @@ Short, important, mildly stern.
 
 ## What's new
 
-**1.0.** The number is round, the board is still square.
+**1.1.** The engines got their own bus and stopped waiting for Moraine's.
 
-- **Delete models from the menus**, with or without the profiles that use
-  them. Projectors, draft heads and half-finished downloads too.
-- **QuarkStar's hybrid KV cache.** For Qwen4 it takes about a third less memory
-  than before, and for Inkling 2 Mini a quarter less, at long contexts.
-- **Muse Glimmer 1.5 on PreonStar**, as a BCQ folder.
-- **A new profile keeps its settings** when you pick the model last. Thanks to
-  @mix3d for the fix.
-- Newer llama.cpp, QuarkStar, PreonStar, llama-swap and base system.
+- **[Newer engines between releases](#newer-engines-between-releases).**
+  GitHub builds the latest llama.cpp, QuarkStar and PreonStar every night. You
+  install them with one click, and go back with another.
+- **[Network settings](#network)** in `moraine-setup`: a fixed address, or
+  anything `setup-interfaces` can do. A change that locks you out undoes itself.
+- **`su` works.** It said "must be suid to work properly", and it was right.
+- Newer llama.cpp, QuarkStar and PreonStar.
 
 Coming from 0.9.4 or older? Then you are also getting
 [0.9.5](CHANGELOG.md), the security release, and you want it.
@@ -555,10 +621,10 @@ The full story, and every release before it, is in the
 | Base system | Alpine Linux 3.25.1 (musl, busybox, OpenRC, dropbear) |
 | Kernel | Alpine `linux-lts` 7.3.11 + `amdgpu` rebuilt with Moraine's rebase of the [BC-250 40 CU unlock](https://github.com/duggasco/bc250-40cu-unlock) (WGP masks, checks and logging added) |
 | GPU driver | Mesa 26.3.3, RADV only, built without LLVM |
-| llama.cpp | [b13816](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
+| llama.cpp | [b13866](https://github.com/ggml-org/llama.cpp) (mainline), Vulkan: `llama-server`, `llama-bench` |
 | llama.cpp-bc250 | [rev 42](https://github.com/hojnikb/llama.cpp-bc250) (llama.cpp b13666 + BC-250 patches: NVMe mode, fused Inkling ops): `llama-server-bc250`, `llama-bench-bc250` |
-| QuarkStar | Commit [`22ce051`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
-| PreonStar | Commit [`3f0f23a`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
+| QuarkStar | Commit [`b71aee3`](https://github.com/Ninnix/q36): `q36-server`, `q36-bench` |
+| PreonStar | Commit [`199ad80`](https://github.com/Trecto34/PreonStar), AGPL-3.0-only: `p36-server`, `p36-bench` |
 | Model swapping | [llama-swap](https://github.com/mostlygeek/llama-swap) v287 (upstream release binary) |
 | Vocabulary pruning | `moraine-prune-vocab`, a C port of [ASCII-Condensed-prune-tools](https://github.com/bsaleh03/ASCII-Condensed-prune-tools) |
 | GPU governor | [cyan-skillfish-governor](https://github.com/filippor/cyan-skillfish-governor/tree/smu), `smu` branch, commit `34cea69` + 3 patches |
@@ -591,6 +657,9 @@ sudo ./build.sh             # work/out/moraine.img, moraine-root.img
 sudo ./build.sh release     # work/out/release: both as .xz, and SHA256SUMS
 ```
 
+To update the engines first: `./engines/bump llama` (or `bc250`, `q36`, `p36`)
+points the recipe at the latest version.
+
 Individual stages: `./build.sh packages [pkg...]`, `rootfs`, `image`,
 `shell` (enter the builder chroot), `clean`. Mesa, llama.cpp and the `amdgpu`
 module are the slow builds. Now is a good time to make coffee. Possibly
@@ -606,6 +675,8 @@ ignored by git.
 ```
 config.env                      build settings (config.local overrides)
 build.sh                        builder / packages / rootfs / image
+engines/                        engine packs: what to build, publishing, signing
+.github/workflows/engines.yml   builds them every night
 overlay/                        static files copied into the rootfs
 packages/
   moraine-base/                 GTT sizing, first-boot disk layout, boot-partition import,

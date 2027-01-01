@@ -1,6 +1,6 @@
 # Menu-driven setup for the Moraine.
 pkgname=moraine-setup
-pkgver=2.7
+pkgver=2.8
 pkgrel=0
 pkgdesc="Moraine setup tool (CU mode / WGP masks, governor, LLM server wizard and swap mode, vocabulary pruning)"
 url="https://github.com/hojnikb/moraine"

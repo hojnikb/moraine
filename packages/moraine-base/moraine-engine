@@ -1,0 +1,348 @@
+#!/bin/sh
+# moraine-engine: newer inference engines without a new Moraine.
+#
+# Every night GitHub builds the engines' latest versions with Moraine's own
+# recipes and puts them on the pre-release "engines" of $UPDATE_REPO
+# (.github/workflows/engines.yml). This tool installs them on the data
+# partition, next to the engines the system came with, which stay where they
+# are. Nothing is installed unless you ask for it.
+#
+# usage: moraine-engine status            what runs, what is available
+#        moraine-engine check             look for newer versions
+#        moraine-engine update ENGINE     install the newest one and switch to it
+#        moraine-engine back ENGINE [previous]
+#                                         use the built-in engine again (or the
+#                                         version before this one)
+#        moraine-engine log
+#   ENGINE: llama (llama.cpp), bc250 (llama.cpp-bc250), q36 (QuarkStar),
+#   p36 (PreonStar). "update" runs in the background (/run/moraine/engine.state).
+#
+# Before a new version is used it has to start and to know every option
+# Moraine passes (engine-check). If the LLM server is running on that engine,
+# it is restarted, and has to load the model and answer a request;
+# otherwise the version from before comes back by itself.
+#
+#   /data/engines/ENGINE/VERSION/   a pack: usual paths below it, engine.info
+#   /data/engines/ENGINE/current    link to the one in use (llama-run follows it
+#                                   through engine-root), previous: the one before
+[ "$(id -u)" = 0 ] || exec doas /usr/sbin/moraine-engine "$@"      # see /etc/doas.d/moraine.conf
+set -u
+
+UPDATE_REPO=hojnikb/moraine
+[ -r /etc/moraine/update.conf ] && . /etc/moraine/update.conf
+: "${ENGINE_URL:=https://github.com/$UPDATE_REPO/releases/download/engines}"
+
+ENGINES="llama bc250 q36 p36"
+ENG=/data/engines
+IDX=$ENG/index                       # the published index, checked
+CHECKED=$ENG/checked                 # checked=TIME, error=TEXT
+RUN=/run/moraine
+STATE=$RUN/engine.state
+LOCK=$RUN/engine.lock
+LOG=/var/log/moraine-update.log
+KEY=/usr/share/moraine/engine-key.pem
+CONF=/etc/conf.d/llama-server
+WORKER=moraine-dl
+LIB=/usr/libexec/moraine
+umask 022
+
+log() { printf '%s engine: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"; }
+die() { echo "moraine-engine: $*" >&2; log "error: $*"; exit 1; }
+label() { case $1 in llama) echo llama.cpp ;; bc250) echo llama.cpp-bc250 ;; q36) echo QuarkStar ;; p36) echo PreonStar ;; esac; }
+known() { case ${1:-} in llama|bc250|q36|p36) return 0 ;; esac; die "which engine? One of: $ENGINES"; }
+# values in our own small files: letters, digits and . _ - only
+v() { sed -n "s/^$2=\([A-Za-z0-9._-]*\)$/\1/p" "$1" 2>/dev/null | head -n1; }
+builtin_info() { echo "/usr/share/moraine/engines/$1.info"; }
+alpine() { cut -d. -f1,2 /etc/alpine-release; }
+have_data() { grep -qs " /data " /proc/mounts; }
+conf() { sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" "$CONF" 2>/dev/null | tail -n1; }
+
+setstate() {   # status message [progress]
+	mkdir -p "$RUN"
+	printf 'status=%s\nengine=%s\nmessage=%s\nprogress=%s\ntime=%s\n' "$1" "${E:-}" "$2" "${3:-}" "$(date +%s)" > "$STATE.new"
+	mv -f "$STATE.new" "$STATE"
+}
+state_kv() { sed -n "s/^$1=//p" "$STATE" 2>/dev/null | head -n1; }
+job_running() {
+	local p
+	p=$(cat "$LOCK" 2>/dev/null)
+	case $p in ''|*[!0-9]*) return 1 ;; esac
+	[ -r "/proc/$p/cmdline" ] || return 1
+	tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -q 'moraine-engine job'
+}
+
+# --- the index ---
+# engine|version|epoch|alpine|size|sha256|file|commit, checked line by line;
+# with a key in the image it must carry a valid signature as its last line.
+fetch_index() {
+	local t="$ENG/.index.new"
+	mkdir -p "$ENG"
+	wget -q -T 30 -O - "$ENGINE_URL/engines.idx" 2>/dev/null | head -c 100000 > "$t"
+	[ -s "$t" ] || { echo "could not get the list from GitHub"; return 1; }
+	if [ -f "$KEY" ]; then
+		sed -n 's/^sig|\([A-Za-z0-9+/=]*\)$/\1/p' "$t" | openssl base64 -d -A > "$t.sig" 2>/dev/null
+		grep -v '^sig|' "$t" > "$t.body"
+		openssl dgst -sha256 -verify "$KEY" -signature "$t.sig" "$t.body" >/dev/null 2>&1 ||
+			{ echo "the list of engines has no valid signature"; return 1; }
+		mv -f "$t.body" "$t"
+	fi
+	awk -F'|' 'NF == 8 && $1 ~ /^(llama|bc250|q36|p36)$/ && $2 ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && length($2) <= 40 &&
+		$3 ~ /^[0-9]+$/ && length($3) <= 11 && $4 ~ /^[0-9]+\.[0-9]+$/ && $5 ~ /^[0-9]+$/ && length($5) <= 10 &&
+		$6 ~ /^[0-9a-f]+$/ && length($6) == 64 && $7 == $1 "-" $2 ".tar.xz" && $8 ~ /^[0-9a-f]+$/' "$t" > "$t.ok"
+	[ -s "$t.ok" ] || { echo "the list of engines is empty or damaged"; return 1; }
+	mv -f "$t.ok" "$IDX"
+}
+# The newest pack for this system: the index line, or nothing
+newest() {   # engine
+	awk -F'|' -v e="$1" -v a="$(alpine)" '$1 == e && $4 == a && $3 + 0 > m { m = $3 + 0; l = $0 } END { if (l) print l }' "$IDX" 2>/dev/null
+}
+f() { printf '%s' "$1" | cut -d'|' -f"$2"; }
+
+# version and epoch of what runs now
+active() {   # engine -> "version epoch pack|builtin"
+	local r i
+	r=$("$LIB/engine-root" "$1")
+	if [ -n "$r" ]; then i=$r/engine.info; else i=$(builtin_info "$1"); fi
+	echo "$(v "$i" VERSION) $(v "$i" EPOCH) $( [ -n "$r" ] && echo pack || echo builtin)"
+}
+previous() {   # engine -> version of the pack to go back to, if it is newer than the built-in one
+	local p="$ENG/$1/previous" b
+	[ -f "$p/engine.info" ] && [ "$(v "$p/engine.info" ALPINE)" = "$(alpine)" ] || return 0
+	b=$(v "$(builtin_info "$1")" EPOCH)
+	[ "$(v "$p/engine.info" EPOCH)" -gt "${b:-0}" ] 2>/dev/null && v "$p/engine.info" VERSION
+	return 0
+}
+
+cmd_status() {
+	local e l a
+	have_data && echo "supported=yes" || echo "supported=no"
+	[ -f "$CHECKED" ] && grep -E '^(checked=[0-9]+|error=[A-Za-z0-9 ,.-]*)$' "$CHECKED"
+	for e in $ENGINES; do
+		[ -f "$(builtin_info "$e")" ] || continue
+		set -- $(active "$e")
+		printf '%s_version=%s\n%s_epoch=%s\n%s_source=%s\n' "$e" "${1:-}" "$e" "${2:-0}" "$e" "${3:-builtin}"
+		a=${2:-0}
+		printf '%s_builtin=%s\n%s_previous=%s\n' "$e" "$(v "$(builtin_info "$e")" VERSION)" "$e" "$( [ "${3:-}" = pack ] && previous "$e")"
+		l=$(newest "$e")
+		[ -n "$l" ] || continue
+		printf '%s_latest=%s\n%s_latest_epoch=%s\n%s_size=%s\n%s_available=%s\n' "$e" "$(f "$l" 2)" "$e" "$(f "$l" 3)" "$e" "$(f "$l" 5)" \
+			"$e" "$( [ "$(f "$l" 3)" -gt "$a" ] 2>/dev/null && echo yes || echo no)"
+	done
+	if [ -f "$STATE" ]; then
+		case $(state_kv status) in
+		done|failed) ;;
+		*) # a job that died without a word (power cut, killed)
+			job_running || [ $(( $(date +%s) - $(state_kv time) )) -lt 15 ] || setstate failed "it was interrupted" ;;
+		esac
+		sed 's/^/job_/' "$STATE"
+	fi
+	return 0
+}
+
+cmd_check() {
+	local err
+	have_data || die "this disk has no data partition (Moraine 0.8 layout)"
+	if err=$(fetch_index); then printf 'checked=%s\nerror=\n' "$(date +%s)" > "$CHECKED"
+	else
+		printf 'checked=%s\nerror=%s\n' "$(date +%s)" "$err" > "$CHECKED"
+		echo "$err" >&2; return 1
+	fi
+}
+
+cmd_update() {   # engine
+	local l
+	known "${1:-}"; E=$1
+	have_data || die "this disk has no data partition (Moraine 0.8 layout)"
+	job_running && die "an engine update is already running"
+	[ -s "$IDX" ] || cmd_check || exit 1
+	l=$(newest "$E")
+	[ -n "$l" ] || die "there is no newer $(label "$E") for this version of Moraine"
+	set -- $(active "$E")
+	[ "$(f "$l" 3)" -gt "${2:-0}" ] || die "$(label "$E") ${1:-} is the newest there is"
+	setstate starting "starting"
+	( trap '' HUP; exec setsid "$0" job "$E" </dev/null >/dev/null 2>&1 ) &
+	echo "started; follow with: moraine-engine status"
+}
+
+# --- the background job ---
+job_fail() {
+	log "$(label "$E"): $1"
+	setstate failed "$1"
+	rm -rf "${ENG:?}/${E:?}/.new"
+	exit 1
+}
+
+# Is the LLM server running on this engine, with its model loaded?
+in_use() {
+	local e
+	e=$(conf LLAMA_ENGINE); : "${e:=llama}"
+	case "$e $(conf LLAMA_ARGS) " in "llama "*" --nvme-mode on "*) e=bc250 ;; esac
+	[ "$e" = "$E" ] || return 1
+	[ "$(conf LLAMA_MODE)" != swap ] || [ -n "$(conf LLAMA_ACTIVE)" ] || return 1
+	rc-service llama-server status >/dev/null 2>&1 && "$LIB/llm-ready" 5
+}
+engine_pid() { pidof llama-server q36-server p36-server 2>/dev/null; }
+# Does any engine process run from a pack of this engine (also one that is
+# still loading, or that swap mode started)?
+pack_running() {
+	local p
+	for p in $(engine_pid); do
+		case $(readlink "/proc/$p/exe") in "$ENG/$E"/*) return 0 ;; esac
+	done
+	return 1
+}
+
+restart_server() {
+	: > /run/moraine-no-load-progress
+	rc-service llama-server restart >/dev/null 2>&1
+	rm -f /run/moraine-no-load-progress
+}
+# Restart the server and wait until the model answers a request. The
+# service restarts a crashed engine, so a changing process id is a crash.
+restart_and_try() {
+	local t=0 max pid first= port key model body
+	max=$(conf LLAMA_LOAD_TIMEOUT); case $max in ''|*[!0-9]*) max=900 ;; esac
+	restart_server
+	while ! "$LIB/llm-ready" 3; do
+		pid=$(engine_pid)
+		if [ -n "$pid" ]; then
+			[ -z "$first" ] && first=$pid
+			[ "$pid" = "$first" ] || { WHY="it crashes while loading the model"; return 1; }
+		elif [ -n "$first" ]; then WHY="it stops while loading the model"; return 1
+		elif [ $t -gt 60 ]; then WHY="it does not start with this model"; return 1
+		fi
+		[ $t -lt "$max" ] || { WHY="the model was not loaded after $max seconds"; return 1; }
+		sleep 3; t=$((t + 3))
+	done
+	pid=$(engine_pid)
+	# one short answer. Its text doesn't matter, and neither does a refusal
+	# (an embedding model): the engine has to survive it.
+	port=$(conf LLAMA_PORT); key=$(conf LLAMA_API_KEY); model=$(conf LLAMA_ACTIVE)
+	body="{\"model\":\"${model:-default}\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"Say hello.\"}]}"
+	set -- --header "Content-Type: application/json"
+	[ -n "$key" ] && set -- "$@" --header "Authorization: Bearer $key"
+	wget -q -T 300 -O /dev/null "$@" --post-data "$body" "http://127.0.0.1:${port:-8080}/v1/chat/completions" 2>/dev/null
+	sleep 2
+	[ "$(engine_pid)" = "$pid" ] && "$LIB/llm-ready" 10 || { WHY="it crashes when it is asked something"; return 1; }
+	return 0
+}
+
+switch_to() {   # version, or nothing for the built-in engine
+	if [ -n "$1" ]; then ln -sfn "$1" "$ENG/$E/current"; else rm -f "${ENG:?}/${E:?}/current"; fi
+}
+drop() {   # version: delete that pack of this engine
+	case ${1:-} in ''|.*|*/*|current|previous) return 0 ;; esac
+	rm -rf "${ENG:?}/${E:?}/${1:?}"
+}
+# Keep the packs the links point to, delete the rest.
+tidy() {
+	local p n
+	for p in "$ENG/$E"/*/; do
+		p=${p%/}; n=${p##*/}
+		[ -d "$p" ] && [ ! -L "$p" ] || continue
+		[ "$n" = "$(readlink "$ENG/$E/current")" ] || [ "$n" = "$(readlink "$ENG/$E/previous")" ] || drop "$n"
+	done
+}
+
+cmd_job() {   # engine
+	known "${1:-}"; E=$1
+	job_running && exit 1
+	echo $$ > "$LOCK"
+	local l ver size sum file have w old oldver was_used why d dl
+	l=$(newest "$E")
+	set -- $(active "$E")
+	[ -n "$l" ] && [ "$(f "$l" 3)" -gt "${2:-0}" ] || job_fail "nothing newer to install"
+	ver=$(f "$l" 2) size=$(f "$l" 5) sum=$(f "$l" 6) file=$(f "$l" 7)
+	d=$ENG/$E dl=$ENG/.dl/$file
+	mkdir -p "$d" "$ENG/.dl"
+	chown root:root "$ENG" "$d"; chmod 755 "$ENG" "$d"
+	log "$(label "$E") $ver: installing"
+
+	# 1. download (resumable) and compare the checksum
+	have=$(df -Pk "$ENG" | awk 'NR == 2 { print $4 }')
+	[ "${have:-0}" -gt $((size / 1024 * 6 + 65536)) ] || job_fail "not enough space on the data partition"
+	setstate downloading "downloading $(label "$E") $ver" 0
+	[ -f "$dl" ] && [ "$(stat -c %s "$dl")" -ge "$size" ] &&
+		[ "$(sha256sum "$dl" | cut -d' ' -f1)" != "$sum" ] && rm -f "${dl:?}"
+	if [ "$(stat -c %s "$dl" 2>/dev/null || echo 0)" -lt "$size" ]; then
+		wget -q -c -T 60 -O "$dl" "$ENGINE_URL/$file" 2>/dev/null & w=$!
+		while kill -0 $w 2>/dev/null; do
+			have=$(stat -c %s "$dl" 2>/dev/null || echo 0)
+			setstate downloading "downloading $(label "$E") $ver" $((have * 100 / (size + 1)))
+			sleep 1
+		done
+		wait $w || job_fail "the download failed; try again and it goes on where it stopped"
+	fi
+	setstate checking "checking $(label "$E") $ver"
+	[ "$(sha256sum "$dl" | cut -d' ' -f1)" = "$sum" ] ||
+		{ rm -f "${dl:?}"; job_fail "the download is damaged (wrong checksum) and was deleted"; }
+
+	# 2. unpack, without rights, and hand it to root afterwards
+	rm -rf "${ENG:?}/${E:?}/.new"
+	mkdir "$d/.new"; chown $WORKER "$d/.new"
+	xzcat "$dl" | su-exec $WORKER tar -x -C "$d/.new" 2>/dev/null || job_fail "the pack could not be unpacked"
+	rm -f "${dl:?}"
+	chown -hR root:root "$d/.new"
+	find "$d/.new" -type d -exec chmod 755 {} +
+	find "$d/.new" -type f -exec chmod u=rwX,go=rX {} +
+	[ "$(v "$d/.new/engine.info" ENGINE)" = "$E" ] && [ "$(v "$d/.new/engine.info" VERSION)" = "$ver" ] &&
+		[ "$(v "$d/.new/engine.info" EPOCH)" = "$(f "$l" 3)" ] || job_fail "the pack is not what the list says"
+
+	# 3. does it start here, does it know our options? As the user who runs it
+	setstate testing "testing $(label "$E") $ver"
+	why=$(HOME=/tmp su-exec llama "$LIB/engine-check" "$d/.new" "$E" 2>&1) || job_fail "$(label "$E") $ver was not installed: $(printf %s "$why" | tail -n1)"
+
+	# 4. switch; if a model runs on this engine, it has to run on the new one
+	old=$(readlink "$d/current" 2>/dev/null) oldver=$(active "$E" | cut -d' ' -f1) was_used=
+	in_use && was_used=1
+	drop "$ver"
+	mv "$d/.new" "$d/$ver" || job_fail "could not move the pack into place"
+	switch_to "$ver"
+	if [ -n "$was_used" ]; then
+		setstate trying "loading the model with $(label "$E") $ver"
+		if ! restart_and_try; then
+			why=$WHY
+			setstate trying "going back to $(label "$E") $oldver"
+			switch_to "$old"
+			if restart_and_try; then
+				drop "$ver"
+				job_fail "$(label "$E") $ver did not work: $why. $oldver runs again"
+			fi
+			drop "$ver"
+			job_fail "$(label "$E") $ver did not work: $why. It is $oldver again, but the server does not answer either: $WHY"
+		fi
+	fi
+	# the one before, if it was a pack, stays for "back"
+	if [ -n "$old" ] && [ "$old" != "$ver" ]; then ln -sfn "$old" "$d/previous"; else rm -f "${ENG:?}/${E:?}/previous"; fi
+	tidy
+	log "$(label "$E") $ver in use (before: $oldver)"
+	setstate done "$(label "$E") $ver is in use$( [ -n "$was_used" ] && echo " and answers" || echo "; it was not tried with a model, because none is loaded on it")" 100
+}
+
+cmd_back() {   # engine [previous]
+	local used= to=
+	known "${1:-}"; E=$1
+	job_running && die "an engine update is running"
+	case $(active "$E") in *" pack") ;; *) die "$(label "$E") is the built-in one already" ;; esac
+	if [ "${2:-}" = previous ]; then
+		[ -n "$(previous "$E")" ] || die "there is no version before this one"
+		to=$(readlink "$ENG/$E/previous")
+	fi
+	{ in_use || pack_running; } && used=1
+	switch_to "$to"; rm -f "${ENG:?}/${E:?}/previous"
+	[ -n "$used" ] && restart_server
+	tidy
+	rm -f "${STATE:?}"
+	log "$(label "$E"): back to $(active "$E" | cut -d' ' -f1)"
+	echo "$(label "$E") $(active "$E" | cut -d' ' -f1) is in use again$( [ -n "$used" ] && echo "; the model is loading")"
+}
+
+case ${1:-status} in
+status) cmd_status ;;
+check)  cmd_check ;;
+update) cmd_update "${2:-}" ;;
+job)    cmd_job "${2:-}" ;;
+back)   cmd_back "${2:-}" "${3:-}" ;;
+log)    grep ' engine: ' "$LOG" 2>/dev/null | tail -n 30 ;;
+*) echo "usage: moraine-engine status|check|update ENGINE|back ENGINE [previous]|log" >&2; exit 64 ;;
+esac
