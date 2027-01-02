@@ -24,24 +24,3 @@ There is no GPU on GitHub, so nothing is known about speed or output. The
 board loads the model and asks for a short answer before it keeps a new
 version, and goes back by itself if that fails.
 
-## Setting it up
-
-1. *Settings → Actions → General*: Actions allowed. The workflow asks for its own
-   write permission, the default can stay read-only.
-2. Signing (recommended). On your own computer, not on GitHub:
-
-   ```sh
-   openssl ecparam -name prime256v1 -genkey -noout -out engine-key.pem
-   openssl pkey -in engine-key.pem -pubout -out engines/key.pub.pem
-   ```
-
-   Put the content of `engine-key.pem` into the repository secret
-   `ENGINE_SIGNING_KEY` (*Settings → Secrets and variables → Actions*), then
-   commit `engines/key.pub.pem`; the other way round, publishing stops. Keep a
-   copy of `engine-key.pem` somewhere safe: images built with the public key
-   accept only lists signed with this one. Without the two, boards check the
-   checksums and trust GitHub's HTTPS.
-3. *Actions → Engine packs → Run workflow* for the first round.
-
-GitHub switches the nightly run off after 60 days without activity in the
-repository. The *Actions* page has a button to switch it on again.
